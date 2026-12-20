@@ -1,0 +1,134 @@
+"""Latest-frame mailbox. No background uploads, no persistent screenshots."""
+import base64
+import io
+from pathlib import Path
+import subprocess
+import threading
+import time
+
+from PIL import Image, ImageChops
+
+
+def thumbnail(jpeg):
+    with Image.open(io.BytesIO(jpeg)) as image:
+        image.draft("L", (128, 72))
+        return image.convert("L").resize((128, 72))
+
+
+def changed(a, b):
+    return sum(ImageChops.difference(a, b).histogram()[14:]) >= 12
+
+
+class Frames:
+    def __init__(self, agent):
+        self.agent = agent
+        self.closed = threading.Event()
+        self.ready = threading.Condition()
+        self.latest = self.before = None
+        self.after = time.monotonic()
+        self.wake = threading.Event()
+        threading.Thread(target=self.produce, daemon=True).start()
+
+    def produce(self):
+        a = self.agent
+        while not self.closed.is_set() and not a.token.is_set():
+            if not a.is_paused():
+                stamp = time.monotonic()
+                generation = a._generation
+                try:
+                    ctx = a.context()
+                    data = a.capture_jpeg()
+                    sample = thumbnail(data)
+                    if a.context() != ctx:
+                        data = None
+                except Exception:
+                    data = None
+                if data and not a.is_paused() and generation == a._generation:
+                    with self.ready:
+                        self.latest = stamp, generation, ctx, data, sample
+                        self.ready.notify_all()
+            self.wake.wait(0.065 if self.before is not None else 0.16)
+            self.wake.clear()
+
+    def next(self, ctx, generation):
+        deadline = time.monotonic() + 2
+        last = None
+        last_stamp = -1
+        seen = False
+        with self.ready:
+            while time.monotonic() < deadline:
+                if self.agent.token.is_set() or self.agent._generation != generation:
+                    return None
+                if self.latest:
+                    stamp, gen, target, data, sample = self.latest
+                    if (stamp != last_stamp and stamp >= self.after and target == ctx and gen == generation
+                            and time.monotonic() - stamp < 0.45):
+                        if (self.before is None or stamp - self.after > 0.38 or
+                                (seen and not changed(last, sample))):
+                            self.current = sample
+                            self.before = None
+                            return data
+                        seen |= changed(self.before, sample)
+                        last = sample
+                        last_stamp = stamp
+                self.ready.wait(0.025)
+        raise RuntimeError("未能取得当前窗口的新画面")
+
+    def acted(self):
+        self.after = time.monotonic()
+        self.before = self.current
+        self.wake.set()
+
+
+def read_uia(ctx):
+    exe = Path(__file__).resolve().parents[1] / ".venv/controls.exe"
+    hwnd, pid, width, height = ctx
+    result = subprocess.run([exe, str(hwnd)], capture_output=True, check=True, timeout=1.2,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+    items = {}
+    for line in result.stdout.decode("ascii").splitlines():
+        uid, x, y, role, label = line.split("\t")
+        x, y = int(x), int(y)
+        if 0 <= x < width and 0 <= y < height:
+            items["U"+str(len(items))] = dict(uid=uid, name=base64.b64decode(label).decode(),
+                role=role.split(".")[-1], x=round(x*1000/(width-1)), y=round(y*1000/(height-1)))
+    return items
+
+
+class Targets:
+    def __init__(self, ctx, browser):
+        self.ready = threading.Event()
+        self.ctx, self.browser = ctx, browser
+        self.dom = browser is not None and browser.owner == ctx[:2]
+        self.items = {}
+        def scan():
+            try:
+                self.items = browser.scan(ctx) if self.dom else read_uia(ctx)
+            except Exception:
+                self.items = {}
+            finally:
+                self.ready.set()
+        threading.Thread(target=scan, daemon=True).start()
+
+    def public(self, stop):
+        deadline = time.monotonic() + (0.55 if self.dom else 0.85)
+        while not self.ready.wait(0.02):
+            if stop() or time.monotonic() > deadline:
+                return {}
+        return {key: {k: row[k] for k in ("name", "role")} for key, row in self.items.items()}
+
+    def resolve(self, action, offered):
+        if not isinstance(action, dict) or "target" not in action:
+            return action, None
+        key = action["target"]
+        if (not isinstance(key, str) or key not in offered or
+                action != {"type": "click", "target": key}):
+            raise ValueError("只能单击本步列出的控件")
+        row = self.items[key]
+        if self.dom:
+            return action, row
+        return dict(type="click", x=row["x"], y=row["y"], button="left", clicks=1), row
+
+    def verify(self, row):
+        if row not in read_uia(self.ctx).values():
+            raise RuntimeError("控件已移动或消失，已阻止旧点击")

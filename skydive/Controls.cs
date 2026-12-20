@@ -1,0 +1,51 @@
+using System;
+using System.Collections.Generic;
+using System.Windows.Automation;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Diagnostics;
+
+class Controls {
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(System.Drawing.Point point);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
+
+    [MTAThread]
+    static int Main(string[] args) {
+        SetProcessDPIAware();
+        var hwnd = new IntPtr(long.Parse(args[0]));
+        if (GetForegroundWindow() != hwnd) return 1;
+        var clock = Stopwatch.StartNew();
+        var walker = TreeWalker.ControlViewWalker;
+        var queue = new Queue<AutomationElement>();
+        queue.Enqueue(AutomationElement.FromHandle(hwnd));
+        int visited = 0, emitted = 0;
+        while (queue.Count > 0 && visited < 400 && emitted < 48 && clock.ElapsedMilliseconds < 550) {
+            var parent = queue.Dequeue();
+            try {
+                for (var e = walker.GetFirstChild(parent); e != null && visited++ < 400 &&
+                        clock.ElapsedMilliseconds < 550; e = walker.GetNextSibling(e)) {
+                    var c = e.Current;
+                    if (c.IsPassword || c.IsOffscreen || !c.IsEnabled) continue;
+                    var t = c.ControlType;
+                    if (t != ControlType.Edit) queue.Enqueue(e);
+                    if (t != ControlType.Button && t != ControlType.Hyperlink &&
+                        t != ControlType.CheckBox && t != ControlType.MenuItem &&
+                        t != ControlType.TabItem && t != ControlType.RadioButton) continue;
+                    var r = c.BoundingRectangle;
+                    if (r.IsEmpty || r.Width < 6 || r.Height < 6) continue;
+                    int x = (int)(r.Left+r.Width/2), y = (int)(r.Top+r.Height/2);
+                    if (GetAncestor(WindowFromPoint(new System.Drawing.Point(x,y)),2) != hwnd) continue;
+                    string name = c.Name.Trim();
+                    if (name.Length == 0 || name.Length > 80) continue;
+                    string id = string.Join(".", e.GetRuntimeId());
+                    Console.WriteLine("{0}\t{1}\t{2}\t{3}\t{4}", id, x, y,
+                        t.ProgrammaticName, Convert.ToBase64String(Encoding.UTF8.GetBytes(name)));
+                    if (++emitted == 48) break;
+                }
+            } catch (ElementNotAvailableException) {} catch (InvalidOperationException) {}
+        }
+        return GetForegroundWindow() == hwnd ? 0 : 1;
+    }
+}
