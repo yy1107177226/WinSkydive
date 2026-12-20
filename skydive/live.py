@@ -99,7 +99,7 @@ class Decoder:
         self.interrupted = False
         self.discontinuity = discontinuity
 
-    def feed(self, block, rate):
+    def feed(self, block, rate, *, padding=False):
         s, r = self.stream, self.r
         s.accept_waveform(rate, block)
         while r.is_ready(s):
@@ -119,12 +119,50 @@ class Decoder:
                     self.command(*result)
                     self.interrupted = result[0]
             if final:
-                # Keep the recognizer's buffered lookahead for the next sentence.
-                if not r.reset(s):
+                # 2.0.4 returns None on success. Preserve real lookahead, but
+                # never carry artificial padding into the next utterance.
+                if padding or r.reset(s) is False:
                     self.stream = r.create_stream()
                 self.previous = ""
                 self.interrupted = False
                 self.discontinuity = False
+                return True
+        return False
+
+
+class QuietTail:
+    """Accelerate endpoint detection only after clear speech then quiet."""
+    def __init__(self, rate):
+        import numpy as np
+        self.rate = rate
+        self.lead_in = np.zeros(round(rate * .56), dtype="float32")
+        self.silence = self.lead_in[:round(rate * .16)]
+        self.reset()
+
+    def reset(self):
+        self.voiced = self.quiet = 0
+
+    def observe(self, rms, frames):
+        if rms >= .005:
+            self.voiced += frames
+        self.quiet = self.quiet + frames if rms < .0015 else 0
+        if self.quiet < self.rate * .52:
+            return False
+        ready = self.voiced >= self.rate * .08
+        self.reset()
+        return ready
+
+    def flush(self, engine, cancel):
+        # Supply lookahead one model chunk at a time. Never promote a partial
+        # to a command. The recognizer must still confirm an endpoint.
+        for _ in range(8):
+            if cancel.is_set():
+                return
+            if engine.feed(self.silence, self.rate, padding=True):
+                # Restore roughly the quiet interval as clean context. No
+                # microphone samples are replayed or skipped between commands.
+                if not cancel.is_set():
+                    engine.feed(self.lead_in, self.rate)
                 return
 
 
@@ -158,6 +196,20 @@ class VoiceRuntime:
     def __init__(self):
         self.lock = threading.Lock()
         self._net = None
+        self.fast_endpoint = threading.Event()
+        self.fast_endpoint.set()
+
+    def warm_up(self):
+        """Load weights only. Opening the input device requires Start."""
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
+            self.recognizer()
+        except Exception:
+            # The listener retries and reports errors when voice is requested.
+            pass
+        finally:
+            self.lock.release()
 
     def recognizer(self):
         # Called under lock, including during stop/start handoff.
@@ -208,6 +260,7 @@ class LiveListener:
                     return Decoder(net, command, lambda text: notify("partial", text),
                                    discontinuity=discontinuity)
                 engine = decoder()
+                tail = QuietTail(rate)
                 frames = max(1, rate//50)
                 audio = AudioBuffer()
                 with sd.InputStream(samplerate=rate, channels=1, dtype="float32",
@@ -224,11 +277,16 @@ class LiveListener:
                             continue
                         if lost:
                             engine = decoder(discontinuity=True)
+                            tail.reset()
                             notify("gap", "")
                         if not cancel.is_set():
-                            engine.feed(samples, rate)
+                            rms = float(np.sqrt(np.mean(samples * samples)))
+                            if engine.feed(samples, rate) or not self.runtime.fast_endpoint.is_set():
+                                tail.reset()
+                            elif tail.observe(rms, len(samples)):
+                                tail.flush(engine, cancel)
                             # Send only changes in the meter, at most once per 120 ms.
-                            peak = max(peak, float(np.sqrt(np.mean(samples * samples))))
+                            peak = max(peak, rms)
                             count += 1
                             if count == 6:
                                 level = sum(peak >= t for t in (.003, .01, .03, .08))

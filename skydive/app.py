@@ -103,6 +103,7 @@ class SkydiveApp:
         self._loaded_origin = None
         self._approval = None
         self.voice_auto = tk.BooleanVar(value=True)
+        self.fast_endpoint = tk.BooleanVar(value=True)
         self._preview_image = None
         self._last_preview = None
         self._last_terminal = None
@@ -143,6 +144,7 @@ class SkydiveApp:
             self._log("warning", "全局 F8 不可用，执行中请使用浮窗的中止按钮。")
         self._voice_runtime = VoiceRuntime()
         self.voice = self._new_voice()
+        threading.Thread(target=self._voice_runtime.warm_up, daemon=True).start()
         self.root.bind_all("<KeyPress-F8>", self._on_stop_key)
         self.root.after(30, self._poll_events)
         self._log("system", "就绪。输入任务按回车开始，执行中可点“中止”或按 F8 停止；点“开始”后直接说话即可执行，无需唤醒词，说“暂停 / 继续 / 停止”控制任务；模型配置在“设置”中。")
@@ -419,7 +421,9 @@ class SkydiveApp:
         voice_row.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(10, 0))
         ttk.Checkbutton(voice_row, text="听写后自动提交（本次）", style="Card.TCheckbutton",
                         variable=self.voice_auto).pack(side="left")
-        ttk.Label(voice_row, text="取消勾选则只填入指令，按回车提交。滚动、翻页和缩放在本机执行。",
+        ttk.Checkbutton(voice_row, text="快速断句（本次）", style="Card.TCheckbutton",
+                        variable=self.fast_endpoint, command=self._toggle_endpoint).pack(side="left", padx=8)
+        ttk.Label(voice_row, text="长句容易被打断时，关闭快速断句。",
                   style="CardMuted.TLabel").pack(side="left", padx=(12, 0))
         local_row = ttk.Frame(settings_card, style="Card.TFrame")
         local_row.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(10, 0))
@@ -1018,6 +1022,13 @@ class SkydiveApp:
         else:
             self.start_voice()
 
+    def _toggle_endpoint(self):
+        fast = self._voice_runtime.fast_endpoint
+        if self.fast_endpoint.get():
+            fast.set()
+        else:
+            fast.clear()
+
     def _new_voice(self):
         generation = self._voice_generation
         def command(action, phrase):
@@ -1072,7 +1083,7 @@ class SkydiveApp:
                 self.root.after(25, self._drain_voice)
                 return
             self.task_var.set(phrase)
-            if self.voice_auto.get() or shortcut(phrase):
+            if self.voice_auto.get():
                 self._auto_phrase = phrase
                 self.start_task()
             else:

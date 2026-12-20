@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from skydive.card import OverlayCard, HISTORY_H, CARD_W
-from skydive.live import shortcut, LiveListener, VoiceRuntime
+from skydive.live import shortcut, LiveListener, VoiceRuntime, QuietTail, Decoder
 from skydive.agent import Agent
 
 from skydive.app import SkydiveApp
@@ -92,6 +92,72 @@ class VoiceCardTests(unittest.TestCase):
                 self.assertIs(one.runtime.recognizer(), two.runtime.recognizer())
             build.assert_called_once()
 
+    def test_warm_up_only_loads_weights_and_retries_after_failure(self):
+        runtime = VoiceRuntime()
+        net = Mock()
+        with patch("skydive.live.build_recognizer", side_effect=[RuntimeError(), net]) as build:
+            runtime.warm_up()
+            with runtime.lock:
+                self.assertIs(runtime.recognizer(), net)
+                runtime.warm_up()  # Listener already holds the lock.
+            runtime.warm_up()
+            self.assertEqual(build.call_count, 2)
+            net.create_stream.assert_not_called()
+
+    def test_fast_endpoint_toggle_is_shared_with_listener(self):
+        app = self.app
+        app._voice_runtime = VoiceRuntime()
+        app._voice_generation = 0
+        listener = app._new_voice()
+        app.fast_endpoint = Mock()
+        for enabled in (False, True):
+            app.fast_endpoint.get.return_value = enabled
+            app._toggle_endpoint()
+            self.assertEqual(listener.runtime.fast_endpoint.is_set(), enabled)
+
+    def test_quiet_tail_waits_for_speech_and_unbroken_silence(self):
+        for rate in (16000, 44100, 48000):
+            tail = QuietTail(rate)
+            def feed(rms, count):
+                return [tail.observe(rms, rate // 50) for _ in range(count)]
+            self.assertFalse(any(feed(0, 80) + feed(.02, 1) + feed(0, 30)))
+            self.assertFalse(any(feed(.01, 5) + feed(0, 25) + feed(.003, 1)))
+            self.assertEqual(feed(0, 60), [False]*25 + [True] + [False]*34)
+            feed(.01, 8)
+            tail.reset()
+            self.assertFalse(any(feed(0, 30)))
+
+    def test_quiet_tail_bounded_and_cancellable(self):
+        engine, cancel = Mock(), Mock()
+        cancel.is_set.return_value = False
+        engine.feed.return_value = False
+        tail = QuietTail(16000)
+        tail.flush(engine, cancel)
+        self.assertEqual(engine.feed.call_count, 8)
+        cancel.is_set.return_value = True
+        tail.flush(engine, cancel)
+        self.assertEqual(engine.feed.call_count, 8)
+
+    def test_padding_waits_for_model_endpoint_and_discards_fake_lookahead(self):
+        net, command, cancel = Mock(), Mock(), Mock()
+        cancel.is_set.return_value = False
+        net.is_ready.side_effect = [True, False, True] + [False]*8
+        net.get_result.side_effect = ["打开", "打开设置"]
+        net.is_endpoint.side_effect = [False, True]
+        engine = Decoder(net, command, Mock())
+        QuietTail(16000).flush(engine, cancel)
+        command.assert_called_once_with("task", "打开设置")
+        self.assertEqual(net.create_stream.call_count, 2)
+        net.reset.assert_not_called()
+
+    def test_dictation_shortcut_needs_enter(self):
+        app = Mock(voice_active=True, running=False)
+        app.voice_auto.get.return_value = False
+        with patch("skydive.app.foreground", return_value=(0, 0)):
+            SkydiveApp._handle_voice_command(app, ("task", "下一页"))
+        app.start_task.assert_not_called()
+        app._set_task_state.assert_called_once_with("draft")
+
     def test_new_sentence_replaces_only_automatic_text(self):
         app = self.app
         app.task_entry.get.return_value = app._auto_phrase = "上一页"
@@ -129,7 +195,7 @@ class VoiceCardTests(unittest.TestCase):
         r.is_ready.return_value = True
         r.get_result.side_effect = ["下一页", "上一页"]
         r.is_endpoint.return_value = True
-        r.reset.return_value = True
+        r.reset.return_value = None  # sherpa-onnx 2.0.4 Python binding
         decoder = Decoder(r, command, preview)
         for _ in range(2):
             decoder.feed([], 16000)
