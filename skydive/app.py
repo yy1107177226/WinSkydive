@@ -17,6 +17,7 @@ from .card import (
     CARD_H, CARD_W, OverlayCard, OVERLAY_ACCENT_LIGHT, OVERLAY_ERROR, OVERLAY_FIELD,
     OVERLAY_HINT, OVERLAY_IDLE, OVERLAY_SUCCESS, OVERLAY_WARN,
 )
+from .config import sharing_allowed, remember_sharing, forget_sharing
 from .config import clear_api_key, load_api_key, load_config, save_api_key, save_config
 from .desktop import StopHotkey, capture_primary_jpeg
 from .logbook import append_log, log_path, read_recent_entries
@@ -97,12 +98,10 @@ class SkydiveApp:
         self.browser_status = tk.StringVar(value="浏览器自动识别")
         self._loaded_origin = None
         self._approval = None
-        self._allowed_endpoint = None
         self.voice_auto = tk.BooleanVar(value=False)
         self._preview_image = None
         self._last_preview = None
         self._last_terminal = None
-        self._pending_limit_notice = None
         self._log_write_warned = False
         self._max_steps = 15
         self.profiles = []
@@ -235,6 +234,8 @@ class SkydiveApp:
         self._refresh_title()
 
     def _focus_task_entry(self):
+        if self._approval is not None:
+            return
         try:
             self.card.field_window.focus_force()
             self.task_entry.focus_set()
@@ -306,9 +307,11 @@ class SkydiveApp:
         footer = ttk.Frame(win, padding=(24, 0, 24, 12))
         # Pack the footer before the expandable body so it stays visible when the window is short.
         footer.pack(side="bottom", fill="x")
+        ttk.Button(footer, text="撤销发送授权", command=self._forget_sharing,
+                   style="Secondary.TButton").pack(side="right", padx=(8, 0))
         ttk.Label(footer,
                   text="隐私提醒：模型任务发送指令、控件名和近期动作，默认也发送主屏截图。请勿在含密码、验证码、支付信息的页面启用。",
-                  style="Muted.TLabel", wraplength=780, justify="left").pack(anchor="w")
+                  style="Muted.TLabel", wraplength=635, justify="left").pack(anchor="w")
 
         main = ttk.Frame(win, padding=(24, 0, 24, 10))
         main.pack(fill="both", expand=True)
@@ -381,9 +384,9 @@ class SkydiveApp:
         ttk.Label(steps_row, text="最大步数", style="CardMuted.TLabel").pack(side="left", padx=(0, 6))
         self.max_steps_spin = ttk.Spinbox(steps_row, from_=1, to=50, width=5, textvariable=self.max_steps_var)
         self.max_steps_spin.pack(side="left")
-        ttk.Label(steps_row, text="范围 1-50；达到上限会自动停止并弹窗提醒", style="CardMuted.TLabel").pack(
+        ttk.Label(steps_row, text="1–50 步，到上限自动停止", style="CardMuted.TLabel").pack(
             side="left", padx=(8, 0))
-        ttk.Checkbutton(steps_row, text="逐步确认模型操作", style="Card.TCheckbutton",
+        ttk.Checkbutton(steps_row, text="每步在浮窗确认", style="Card.TCheckbutton",
                         variable=self.stepwise_var).pack(side="left", padx=(20, 0))
         ttk.Checkbutton(steps_row, text="仅发控件", style="Card.TCheckbutton",
                         variable=self.controls_only).pack(side="left", padx=8)
@@ -396,6 +399,13 @@ class SkydiveApp:
                   style="CardMuted.TLabel").pack(side="left", padx=(12, 0))
         win.update_idletasks()
         _apply_dark_window(win)
+
+    def _forget_sharing(self):
+        try:
+            forget_sharing()
+            self._log("system", "已撤销授权，下次使用模型时在浮窗内确认。")
+        except OSError:
+            self._log("warning", "撤销失败，请检查配置目录权限。")
 
     def open_settings(self):
         if self.running:
@@ -424,7 +434,9 @@ class SkydiveApp:
             (index for index, item in enumerate(self.profiles) if item["id"] == cfg["active_profile"]),
             0,
         )
-        self.stepwise_var.set(bool(cfg["stepwise"]))
+        # The previous preview silently enabled stepwise confirmation by default.
+        self.stepwise_var.set(bool(cfg.get("inline_review") and cfg["stepwise"]))
+        self.controls_only.set(bool(cfg.get("controls_only")))
         self._max_steps = cfg["max_steps"]
         self.max_steps_var.set(str(self._max_steps))
         self._refresh_profile_selector()
@@ -440,7 +452,6 @@ class SkydiveApp:
             self.api_key_var.set("")
             self.voice_auto.set(False)
         self._loaded_origin = target
-        self._allowed_endpoint = None
 
 
     def _read_max_steps(self):
@@ -498,6 +509,8 @@ class SkydiveApp:
             "base_url": profile["base_url"],
             "model": profile["model"],
             "stepwise": bool(self.stepwise_var.get()),
+            "inline_review": True,
+            "controls_only": bool(self.controls_only.get()),
             "max_steps": self._max_steps,
             "remember_key": bool(profile["remember_key"]),
             "active_profile": profile["id"],
@@ -568,6 +581,8 @@ class SkydiveApp:
             "base_url": active["base_url"],
             "model": active["model"],
             "stepwise": bool(self.stepwise_var.get()),
+            "inline_review": True,
+            "controls_only": bool(self.controls_only.get()),
             "max_steps": self._max_steps,
             "remember_key": active["remember_key"],
             "active_profile": active["id"],
@@ -727,20 +742,6 @@ class SkydiveApp:
         except RuntimeError:
             self._log("warning", "浏览器前台已改变，请重新提交。")
             return
-        if client and self._allowed_endpoint != (client.endpoint, client.controls_only):
-            scope = "控件名称和类型" if client.controls_only else "主屏幕截图和控件名称、类型"
-            target = foreground()
-            if not messagebox.askyesno(
-                    "允许发送界面信息？",
-                    f"本次会话的模型任务将发送{scope}、指令和最近动作到：\n{client.endpoint}\n\n"
-                    "请先关闭敏感页面。麦克风音频留在本机。是否继续？",
-                    parent=self._dialog_parent(), icon="warning", default="no"):
-                return
-            if not try_focus(target) or foreground() != target:
-                self._log("warning", "前台应用改变，请重新提交。")
-                return
-            self._allowed_endpoint = client.endpoint, client.controls_only
-
         if epoch != self._interrupt:
             return
 
@@ -770,26 +771,44 @@ class SkydiveApp:
         )
         if epoch != self._interrupt:
             self.agent.stop()
-        thread = threading.Thread(target=self._run_agent, args=(self.agent,), daemon=True)
+        thread = threading.Thread(target=self._run_agent, args=(self.agent, foreground()), daemon=True)
         thread.start()
 
-    def _run_agent(self, agent):
+    def _run_agent(self, agent, target):
         try:
+            client = agent.client
+            if client and not sharing_allowed(client.endpoint, client.controls_only):
+                scope = "指令和控件" if client.controls_only else "主屏截图和控件"
+                endpoint = client.endpoint
+                label = "DeepSeek" if endpoint == "https://api.deepseek.com/chat/completions" else endpoint
+                if (foreground() != target or not self._request_confirmation(
+                        f"发{scope}至 {label}", sharing=True)):
+                    self.events.put(("stopped", "未授权发送，任务已停止。", None))
+                    return
+                if agent.token.is_set() or foreground() != target:
+                    return
+                try:
+                    remember_sharing(endpoint, client.controls_only)
+                except OSError:
+                    self.events.put(("warning", "授权无法保存，仅本次生效。", None))
+            if agent.token.is_set() or foreground() != target:
+                self.events.put(("stopped", "目标窗口已变化，已停止。", None))
+                return
             agent.run()
         except Exception as exc:
             self.events.put(("error", f"运行异常：{exc}", None))
         finally:
             self.events.put(("__finished__", "", None))
 
-    def _request_confirmation(self, summary):
-        """Called from the agent thread; blocks until the user answers the modal dialog."""
+    def _request_confirmation(self, summary, sharing=False):
+        owner = self.agent
+        if not owner or owner.token.is_set():
+            return False
         answered = threading.Event()
-        holder = {}
+        holder = dict(owner=owner, sharing=sharing, target=foreground())
         self.events.put(("__confirm__", (summary, answered, holder), None))
-        while not answered.wait(0.1):
-            if self._closing or self.agent is None:
-                return False
-            if self.agent.token.is_set():
+        while not answered.wait(0.05):
+            if self._closing or self.agent is not owner or owner.token.is_set():
                 return False
         return bool(holder.get("approved"))
 
@@ -876,7 +895,7 @@ class SkydiveApp:
         if not self.voice_active:
             return
         if action == "task":
-            if self.running or isinstance(self._approval, tk.Toplevel):
+            if self.running or isinstance(self._approval, tk.Frame):
                 if self.agent:
                     self.agent.stop()
                 self._pending_voice = (action, phrase, self._interrupt)
@@ -981,41 +1000,51 @@ class SkydiveApp:
                 self.root.after(30, self._poll_events)
 
     def _confirm_step(self, summary, answered, holder):
-        # Keep Tk's queue running while waiting for approval, including stop events.
-        owner = self.agent
-        if owner is None or owner.token.is_set() or self._approval:
+        # Use the existing 28px input strip. No new windows, grabs or focus requests.
+        owner, previous = holder["owner"], holder["target"]
+        if self.agent is not owner or owner.token.is_set() or self._approval or foreground() != previous:
             answered.set()
             return
-        previous = foreground()
-        win = self._approval = tk.Toplevel(self.root)
-        win.title("请核对操作")
-        win.configure(bg=BG)
-        win.attributes("-topmost", True)
-        win.resizable(False, False)
-        ttk.Label(win, text=summary, wraplength=460, justify="left").pack(padx=22, pady=16)
-        buttons = ttk.Frame(win)
-        buttons.pack(fill="x", padx=20, pady=(0,16))
+        bar = self._approval = tk.Frame(self.card.field_window, bg=OVERLAY_FIELD)
+        bar.place(x=0, y=0, relwidth=1, height=28)
+        bar.lift()
         def answer(ok=False):
-            if self._approval is not win:
+            if self._approval is not bar:
                 return
             self._approval = None
-            win.destroy()
-            holder["approved"] = bool(ok and self.agent is owner and not owner.token.is_set() and
-                                      try_focus(previous) and foreground()==previous)
+            bar.destroy()
+            self._set_status_color(ACCENT)
+            holder["approved"] = bool(ok and self.agent is owner and not owner.token.is_set()
+                and not owner.is_paused() and try_focus(previous) and foreground() == previous)
             answered.set()
+
         def watch():
-            if self._approval is not win:
+            if self._approval is not bar:
                 return
-            if self._closing or self.agent is not owner or owner.token.is_set():
+            if self._closing or self.agent is not owner or owner.token.is_set() or answered.is_set():
                 answer()
             else:
-                win.after(35, watch)
-        ttk.Button(buttons, text="取消任务", command=answer).pack(side="left")
-        ttk.Button(buttons, text="确认这一步", command=lambda: answer(True)).pack(side="right")
-        win.protocol("WM_DELETE_WINDOW", answer)
-        win.bind("<Escape>", lambda e: answer())
-        win.update_idletasks()
-        win.geometry(f"+{max(0,(win.winfo_screenwidth()-win.winfo_reqwidth())//2)}+{max(0,(win.winfo_screenheight()-win.winfo_reqheight())//2)}")
+                bar.after(35, watch)
+
+        sharing = holder["sharing"]
+        text = summary if sharing else summary.split("\n\n即将执行：", 1)[-1].strip()
+        self._log("warning", summary)
+        self._set_status("请在浮窗内核对，按 F8 可中止。")
+        self._set_status_color(OVERLAY_WARN)
+        button = tk.Button(bar, text="允许并记住" if sharing else "确认执行",
+                           bg="#175ACC", fg="white", relief="flat", bd=0,
+                           font=("Microsoft YaHei UI", 9), padx=5, takefocus=False,
+                           command=lambda: answer(True))
+        button.pack(side="right", fill="y")
+        # Long descriptions can be reviewed without moving the target window.
+        line = tk.Entry(bar, relief="flat", bd=0, highlightthickness=0, takefocus=False,
+                        font=("Microsoft YaHei UI", 9), readonlybackground=OVERLAY_FIELD,
+                        fg="#8A4200")
+        line.insert(0, " ".join(text.splitlines()))
+        line.configure(state="readonly")
+        line.pack(side="left", fill="both", expand=True, padx=3)
+        line.bind("<MouseWheel>", lambda e: line.xview_scroll(-3 if e.delta > 0 else 3, "units"))
+        line.bind("<Escape>", lambda e: answer())
         watch()
 
     def _handle_event(self, kind, text, image):
@@ -1049,7 +1078,6 @@ class SkydiveApp:
         elif kind == "limit":
             self._log("warning", "提示：" + text)
             self._set_status(text)
-            self._pending_limit_notice = text
         elif kind == "error":
             self._log("error", "错误：" + text)
             self._last_terminal = ("错误：" + text, True)
@@ -1087,19 +1115,6 @@ class SkydiveApp:
         else:
             self._set_status("任务已结束。")
             self._set_status_color(OVERLAY_IDLE)
-        if self._pending_limit_notice:
-            notice = self._pending_limit_notice
-            self._pending_limit_notice = None
-            self.root.after(50, lambda: self._show_limit_notice(notice))
-
-    def _show_limit_notice(self, notice):
-        if self._closing:
-            return
-        messagebox.showwarning(
-            "已达到最大步数",
-            f"{notice}\n\n可以调大“最大步数”，或把任务拆成更小的步骤后重试。",
-            parent=self._dialog_parent(),
-        )
 
     def _on_close(self):
         if self.running:

@@ -3,6 +3,7 @@ import binascii
 import copy
 import ctypes
 import json
+import hashlib
 import os
 import sys
 import tempfile
@@ -22,7 +23,9 @@ DEFAULTS = {
     "base_url": DEFAULT_BASE_URL,
     "model": DEFAULT_MODEL,
     "max_steps": 15,
-    "stepwise": os.getenv("WINSKYDIVE_PREVIEW") == "1",
+    "stepwise": False,
+    "inline_review": False,
+    "controls_only": False,
     "remember_key": os.getenv("WINSKYDIVE_PREVIEW") != "1",
     "active_profile": "default",
     "profiles": [dict(DEFAULT_PROFILE)],
@@ -182,6 +185,8 @@ def sanitize(raw):
     max_steps = raw.get("max_steps")
     if isinstance(max_steps, int) and not isinstance(max_steps, bool):
         result["max_steps"] = max(1, min(50, max_steps))
+    for field in ("inline_review", "controls_only"):
+        result[field] = raw.get(field) is True
     stepwise = raw.get("stepwise")
     if isinstance(stepwise, bool):
         result["stepwise"] = stepwise
@@ -266,3 +271,24 @@ def save_config(settings, path=None):
     clean = sanitize(settings)
     _write_json(path, clean)
     return clean
+
+def _sharing_key(endpoint, controls_only):
+    # Never persist a URL path that might contain a private identifier.
+    scope = "controls" if controls_only else "screen"
+    return hashlib.sha256(("v1|" + scope + "|" + endpoint).encode()).hexdigest()
+
+
+def sharing_allowed(endpoint, controls_only):
+    try:
+        raw = (config_dir() / "sharing.json").read_text(encoding="utf-8")
+        return json.loads(raw) == _sharing_key(endpoint, controls_only)
+    except (OSError, ValueError):
+        return False
+
+
+def remember_sharing(endpoint, controls_only):
+    _write_json(config_dir() / "sharing.json", _sharing_key(endpoint, controls_only))
+
+
+def forget_sharing():
+    (config_dir() / "sharing.json").unlink(missing_ok=True)
