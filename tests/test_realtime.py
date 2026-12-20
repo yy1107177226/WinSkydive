@@ -11,7 +11,8 @@ from skydive.agent import Agent
 from skydive.app import SkydiveApp
 from skydive.live import route
 from skydive.model import ModelResult, OpenAICompatibleClient
-from skydive.realtime import Targets, changed, thumbnail
+from skydive.realtime import Snapshot, Targets, changed, thumbnail, read_uia
+from skydive.browser import Browser
 
 CTX = (10, 20, 1920, 1080)
 ROW = dict(uid="abc", role="Button", name="设置", x=640, y=440)
@@ -65,26 +66,93 @@ class RealtimeTests(unittest.TestCase):
         send.assert_not_called()
         self.assertIn("已移动", self.log[-1][1])
 
-    def test_dom_uses_no_mouse(self):
-        browser = Mock(owner=CTX[:2])
-        browser.scan.return_value = {"D1": dict(name="设置", role="BUTTON", batch="private")}
-        agent = self.make("D1", browser)
-        with patch("skydive.agent.execute_action") as send:
-            agent.run()
-        browser.click.assert_called_once()
-        send.assert_not_called()
-        controls = self.client.decide.call_args.kwargs["controls"]
-        self.assertNotIn("batch", controls["D1"])
+    def web(self, tab="t1", doc="d1"):
+        data = Snapshot(U0=ROW)
+        data.tab, data.document = tab, doc
+        return data
 
-    def test_dom_failure_no_replay(self):
-        browser = Mock(owner=CTX[:2])
-        browser.scan.return_value = {"D1": ROW}
-        browser.click.side_effect = RuntimeError("expired")
-        with patch("skydive.agent.execute_action") as send:
-            self.make("D1", browser).run()
-        self.assertEqual(self.log[-1][0], "error")
-        send.assert_not_called()
-        browser.click.assert_called_once()
+    def test_window_class_and_executable(self):
+        from skydive.browser import identify
+        def window(hwnd, buf, size):
+            buf.value = "Chrome_WidgetWin_1"
+        def exe(handle, flags, buf, length):
+            buf.value = "C:/Example/Ego.exe"
+            return True
+        with patch("skydive.browser.user32") as api, patch("skydive.browser.kernel") as kernel:
+            api.GetClassNameW.side_effect = window
+            kernel.QueryFullProcessImageNameW.side_effect = exe
+            self.assertEqual(identify(10,20),"Ego")
+            kernel.CloseHandle.assert_called_once()
+
+    def test_no_browser_chrome_disclosure(self):
+        snap = self.web()
+        with patch("skydive.realtime.read_uia",return_value=snap):
+            controls = Targets(CTX,Browser(CTX[:2],"Edge")).public(lambda:False)
+        self.assertEqual(controls,{"U0":{"name":"设置","role":"Button"}})
+
+    def test_active_tab(self):
+        browser = Browser(CTX[:2], "Edge")
+        browser.check_point = Mock()
+        agent = self.make(browser=browser)
+        with patch("skydive.realtime.read_uia", return_value=self.web()) as reader, \
+                patch("skydive.agent.execute_action", return_value="ok") as send:
+            agent.run()
+        reader.assert_called_with(CTX, web=True)
+        send.assert_called_once()
+        self.assertEqual(self.client.decide.call_args.kwargs["controls"],
+                         {"U0":{"name":"设置", "role":"Button"}})
+
+    def test_web_protocol(self):
+        with patch("skydive.realtime.subprocess.run") as run, patch("pathlib.Path.exists",return_value=True):
+            run.return_value.stdout = b"@1.2\t3.4\r\n5.6\t960\t540\tControlType.Button\tT0s=\r\n"
+            result = read_uia(CTX, web=True)
+            self.assertEqual((result.tab,result.document), ("1.2","3.4"))
+            self.assertEqual(result["U0"]["name"], "OK")
+            self.assertEqual(run.call_args.args[0][-1],"web")
+
+    def test_split_screen_and_occlusion(self):
+        def rect(hwnd, output):
+            obj = output._obj
+            obj.left, obj.top, obj.right, obj.bottom = 0,0,960,1080
+            return True
+        with patch("skydive.browser.user32") as api:
+            api.GetWindowRect.side_effect = rect
+            api.GetAncestor.return_value = 99
+            b = Browser(CTX[:2], "Chrome")
+            action = b.scroll_center(CTX, dict(type="scroll"))
+            self.assertEqual(action["x"],250)
+            with self.assertRaises(RuntimeError):
+                b.check_point(CTX,action)
+
+    def test_switched_tab_or_document(self):
+        for fresh in (self.web("t2"), self.web(doc="d2"), Snapshot()):
+            agent = self.make(browser=Browser(CTX[:2],"Chrome"))
+            with patch("skydive.realtime.read_uia", side_effect=[self.web(), fresh]), \
+                    patch("skydive.agent.execute_action") as send:
+                agent.run()
+            send.assert_not_called()
+            self.assertIn("网页已变化", self.log[-1][1])
+
+    def test_foreground_changed(self):
+        browser = Browser(CTX[:2], "Firefox")
+        with self.assertRaises(RuntimeError):
+            browser.bind(lambda:(11,20,1920,1080))()
+        with patch("skydive.browser.title", side_effect=["A","B"]):
+            pinned = browser.bind(lambda:CTX)
+            self.assertNotEqual(pinned(), pinned())
+
+    def test_detect_browser(self):
+        with patch("skydive.browser.foreground", return_value=CTX[:2]), \
+                patch("skydive.browser.identify", side_effect=["Chrome",None]):
+            self.assertEqual(Browser.current().owner, CTX[:2])
+            self.assertIsNone(Browser.current())
+
+    def test_block_tab_change_between_steps(self):
+        b = Browser(CTX[:2], "Edge")
+        b.accept(self.web())
+        b.accept(self.web(doc="d2"))
+        with self.assertRaises(RuntimeError):
+            b.accept(self.web("t2"))
 
     def test_unknown_or_combined_target(self):
         with patch("skydive.realtime.read_uia", return_value={"U0": ROW}):

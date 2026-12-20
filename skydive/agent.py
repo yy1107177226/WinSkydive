@@ -131,6 +131,8 @@ class Agent:
         self._wait_if_paused()
         self._snapshot_context = self.context() if self.context else None
         self._action_generation = self._generation
+        if self.browser and action["type"] == "scroll":
+            action = self.browser.scroll_center(self._snapshot_context, action)
         self._checkpoint()
         confirm, reason = requires_confirmation(self.instruction, self.stepwise,
             SimpleNamespace(action=action, risk="safe", risk_reason=""))
@@ -139,6 +141,8 @@ class Agent:
         self._checkpoint()
         if self.preflight:
             self.preflight(action, None)
+        if self.browser:
+            self.browser.check_point(self._snapshot_context, action)
         self._checkpoint()
         summary = execute_action(action, self.instruction, self.stepwise, None,
                                  sleep=self._pause, checkpoint=self._checkpoint)
@@ -205,7 +209,7 @@ class Agent:
 
             try:
                 if self.frames and self.client.controls_only and not controls:
-                    self._emit("error", "没有可用控件，请切换到视觉模型或专用 Edge 窗口。")
+                    self._emit("error", "未识别到可用控件，请关闭“仅发控件”并使用视觉模型。")
                     return
                 result = self._decide(screenshot, controls)
                 self._emit("status", f"第 {step} 步：模型 {round((self.now()-captured)*1000)} ms")
@@ -237,6 +241,8 @@ class Agent:
 
             if generation != self._generation:
                 continue
+            if self.browser:
+                self._checkpoint()
             if result.message:
                 self._emit("assistant", result.message)
 
@@ -251,8 +257,7 @@ class Agent:
 
             try:
                 raw, row = targets.resolve(result.action, controls) if targets else (result.action, None)
-                dom = row and targets.dom
-                action = raw if dom else validate_action(raw)
+                action = validate_action(raw)
                 if (self.frames and self.client.controls_only and not row and
                         action["type"] not in {"wait", "finish"}):
                     raise ValueError("控件模式禁止猜测坐标和键盘输入")
@@ -288,21 +293,20 @@ class Agent:
             if generation != self._generation:
                 continue
             self._checkpoint()
-            if row and not dom:
+            if row or (self.browser and targets and action["type"] not in {"wait", "finish"}):
                 targets.verify(row)
-            if self.preflight and not dom:
+            if self.preflight:
                 self.preflight(action, screenshot)
+            if self.browser:
+                self.browser.check_point(self._snapshot_context, action)
             self._checkpoint()
             if generation != self._generation:
                 continue
             self._action_generation = generation
             previous = signature
             try:
-                if dom:
-                    summary = self.browser.click(self._snapshot_context, row, self._checkpoint)
-                else:
-                    summary = execute_action(action, self.instruction, self.stepwise, None,
-                                             sleep=self._pause, checkpoint=self._checkpoint)
+                summary = execute_action(action, self.instruction, self.stepwise, None,
+                                         sleep=self._pause, checkpoint=self._checkpoint)
                 if self.token.is_set():
                     raise Cancelled
             except Cancelled:

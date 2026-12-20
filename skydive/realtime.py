@@ -80,13 +80,23 @@ class Frames:
         self.wake.set()
 
 
-def read_uia(ctx):
+class Snapshot(dict):
+    tab = document = ""
+
+
+def read_uia(ctx, web=False):
     exe = Path(__file__).resolve().parents[1] / ".venv/controls.exe"
-    hwnd, pid, width, height = ctx
-    result = subprocess.run([exe, str(hwnd)], capture_output=True, check=True, timeout=1.2,
+    hwnd, pid, width, height = ctx[:4]
+    command = [exe, str(hwnd)] + (["web"] if web else [])
+    if web and not exe.exists():
+        return Snapshot()
+    result = subprocess.run(command, capture_output=True, check=True, timeout=1.6,
                             creationflags=subprocess.CREATE_NO_WINDOW)
-    items = {}
+    items = Snapshot()
     for line in result.stdout.decode("ascii").splitlines():
+        if line.startswith("@"):
+            items.tab, items.document = line[1:].split("\t")
+            continue
         uid, x, y, role, label = line.split("\t")
         x, y = int(x), int(y)
         if 0 <= x < width and 0 <= y < height:
@@ -99,11 +109,15 @@ class Targets:
     def __init__(self, ctx, browser):
         self.ready = threading.Event()
         self.ctx, self.browser = ctx, browser
-        self.dom = browser is not None and browser.owner == ctx[:2]
+        self.snapshot = None
         self.items = {}
         def scan():
             try:
-                self.items = browser.scan(ctx) if self.dom else read_uia(ctx)
+                if browser:
+                    self.snapshot = read_uia(ctx, web=True)
+                    self.items = self.snapshot
+                else:
+                    self.items = read_uia(ctx)
             except Exception:
                 self.items = {}
             finally:
@@ -111,10 +125,12 @@ class Targets:
         threading.Thread(target=scan, daemon=True).start()
 
     def public(self, stop):
-        deadline = time.monotonic() + (0.55 if self.dom else 0.85)
+        deadline = time.monotonic() + (1.7 if self.browser else 0.85)
         while not self.ready.wait(0.02):
             if stop() or time.monotonic() > deadline:
                 return {}
+        if self.browser and self.snapshot is not None:
+            self.browser.accept(self.snapshot)
         return {key: {k: row[k] for k in ("name", "role")} for key, row in self.items.items()}
 
     def resolve(self, action, offered):
@@ -125,10 +141,10 @@ class Targets:
                 action != {"type": "click", "target": key}):
             raise ValueError("只能单击本步列出的控件")
         row = self.items[key]
-        if self.dom:
-            return action, row
         return dict(type="click", x=row["x"], y=row["y"], button="left", clicks=1), row
 
     def verify(self, row):
+        if self.browser:
+            return self.browser.verify(self.ctx, self.snapshot, row)
         if row not in read_uia(self.ctx).values():
             raise RuntimeError("控件已移动或消失，已阻止旧点击")

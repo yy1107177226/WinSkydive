@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from PIL import Image, ImageTk
 
 from .agent import Agent
-from .browser import Browser
+from .browser import Browser, identify
 from .card import (
     CARD_H, CARD_W, OverlayCard, OVERLAY_ACCENT_LIGHT, OVERLAY_ERROR, OVERLAY_FIELD,
     OVERLAY_HINT, OVERLAY_IDLE, OVERLAY_SUCCESS, OVERLAY_WARN,
@@ -94,7 +94,7 @@ class SkydiveApp:
         self._stop_lock = threading.Lock()
         self._pending_voice = None
         self.controls_only = tk.BooleanVar(value=False)
-        self.browser = Browser(lambda text: self.events.put(("status", text, None)))
+        self.browser_status = tk.StringVar(value="浏览器自动识别")
         self._loaded_origin = None
         self._approval = None
         self._allowed_endpoint = None
@@ -387,7 +387,7 @@ class SkydiveApp:
                         variable=self.stepwise_var).pack(side="left", padx=(20, 0))
         ttk.Checkbutton(steps_row, text="仅发控件", style="Card.TCheckbutton",
                         variable=self.controls_only).pack(side="left", padx=8)
-        ttk.Button(steps_row, text="专用 Edge", command=self.browser.open).pack(side="left")
+        ttk.Label(steps_row, textvariable=self.browser_status, style="CardMuted.TLabel").pack(side="left")
         voice_row = ttk.Frame(settings_card, style="Card.TFrame")
         voice_row.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(10, 0))
         ttk.Checkbutton(voice_row, text="唤醒后自动提交模型任务（本次）", style="Card.TCheckbutton",
@@ -720,6 +720,13 @@ class SkydiveApp:
             self._set_status_color(OVERLAY_ERROR)
             self._log("warning", "未找到可用的前台应用。请点击目标窗口，再下达指令。")
             return
+        browser = Browser.current()
+        context = browser.bind(current_target) if browser else current_target
+        try:
+            initial = context() if browser else None
+        except RuntimeError:
+            self._log("warning", "浏览器前台已改变，请重新提交。")
+            return
         if client and self._allowed_endpoint != (client.endpoint, client.controls_only):
             scope = "控件名称和类型" if client.controls_only else "主屏幕截图和控件名称、类型"
             target = foreground()
@@ -737,6 +744,14 @@ class SkydiveApp:
         if epoch != self._interrupt:
             return
 
+        if browser:
+            try:
+                if context() != initial:
+                    raise RuntimeError()
+            except RuntimeError:
+                self._log("warning", "浏览器目标已变化，请重新提交。")
+                return
+            self._log("status", f"使用当前 {browser.name} 标签页，沿用已有登录状态。")
         self._last_terminal = None
         self._log("user", "任务：" + instruction)
         self._set_status("准备开始…")
@@ -746,8 +761,8 @@ class SkydiveApp:
             client=client,
             instruction=instruction,
             capture_jpeg=capture_primary_jpeg,
-            context=current_target,
-            preflight=preflight, realtime=True, browser=self.browser,
+            context=context,
+            preflight=preflight, realtime=True, browser=browser,
             on_event=lambda kind, text="", image=None: self.events.put((kind, text, image)),
             confirm_callback=self._request_confirmation,
             stepwise=bool(self.stepwise_var.get()) and client is not None,
@@ -932,7 +947,10 @@ class SkydiveApp:
         if not self.running:
             hwnd, pid = foreground()
             if hwnd and pid and pid != os.getpid():
-                self._previous_window = hwnd, pid
+                if self._previous_window != (hwnd, pid):
+                    self._previous_window = hwnd, pid
+                    name = identify(hwnd, pid)
+                    self.browser_status.set(f"当前 {name}" if name else "浏览器自动识别")
         try:
             while True:
                 kind, text, image = self.events.get_nowait()
@@ -1088,7 +1106,6 @@ class SkydiveApp:
             if not messagebox.askyesno("退出", "任务仍在运行，确定停止并退出？", parent=self._dialog_parent(), icon="warning"):
                 return
         self._closing = True
-        self.browser.close()
         if self.agent is not None:
             self.agent.stop()
         self.voice_active = False

@@ -50,14 +50,14 @@ internal static class Launcher {
                 throw new Exception("请安装 Python 3.12 x64，包含启动器、venv 和 Tcl/Tk。");
         }
         if (!File.Exists(Ready)) {
-            Status("正在安装桌面、浏览器和语音组件…");
+            Status("正在安装桌面和语音组件…");
             if (Run(Python, "-c \"import sys,struct,tkinter; sys.exit(sys.version_info[:2]!=(3,12) or struct.calcsize('P')!=8)\"") != 0)
                 throw new Exception("需要带有 Tk 的 Python 3.12 x64。");
-            string source = Directory.Exists("wheels") && Directory.GetFiles("wheels","playwright-*.whl").Length > 0
+            string source = Directory.Exists("wheels") && Directory.GetFiles("wheels","sherpa_onnx-*.whl").Length > 0
                 ? "--no-index --find-links wheels " : "--only-binary=:all: ";
             if (Run(Python, "-m pip install --disable-pip-version-check --no-input " + source +
-                    "--require-hashes -r requirements.txt -r browser.txt") != 0 ||
-                Run(Python, "-c \"import tkinter, PIL, sounddevice, sherpa_onnx, numpy, playwright\"") != 0)
+                    "--require-hashes -r requirements.txt") != 0 ||
+                Run(Python, "-c \"import tkinter, PIL, sounddevice, sherpa_onnx, numpy\"") != 0)
                 throw new Exception("安装失败。请检查网络、目录写入权限及依赖包是否完整。");
             File.WriteAllText(Ready, "ready");
         }

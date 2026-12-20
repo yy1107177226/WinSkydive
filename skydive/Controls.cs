@@ -19,7 +19,24 @@ class Controls {
         var clock = Stopwatch.StartNew();
         var walker = TreeWalker.ControlViewWalker;
         var queue = new Queue<AutomationElement>();
-        queue.Enqueue(AutomationElement.FromHandle(hwnd));
+        var root = AutomationElement.FromHandle(hwnd);
+        bool web = args.Length > 1 && args[1] == "web";
+        if (web) {
+            // Never return browser chrome, other tabs, URLs or input values to the model.
+            var selected = root.FindFirst(TreeScope.Descendants, new AndCondition(
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem),
+                new PropertyCondition(SelectionItemPattern.IsSelectedProperty, true)));
+            var document = root.FindFirst(TreeScope.Descendants, new AndCondition(
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document),
+                new PropertyCondition(AutomationElement.IsOffscreenProperty, false)));
+            if (GetForegroundWindow() != hwnd) return 1;
+            Console.WriteLine("@{0}\t{1}", selected == null ? "" : string.Join(".",selected.GetRuntimeId()),
+                              document == null ? "" : string.Join(".",document.GetRuntimeId()));
+            if (document == null) return 0;
+            root = document;
+            clock.Restart();
+        }
+        queue.Enqueue(root);
         int visited = 0, emitted = 0;
         while (queue.Count > 0 && visited < 400 && emitted < 48 && clock.ElapsedMilliseconds < 550) {
             var parent = queue.Dequeue();
@@ -32,7 +49,9 @@ class Controls {
                     if (t != ControlType.Edit) queue.Enqueue(e);
                     if (t != ControlType.Button && t != ControlType.Hyperlink &&
                         t != ControlType.CheckBox && t != ControlType.MenuItem &&
-                        t != ControlType.TabItem && t != ControlType.RadioButton) continue;
+                        t != ControlType.TabItem && t != ControlType.RadioButton &&
+                        !(web && (t == ControlType.Edit || t == ControlType.ComboBox ||
+                                   t == ControlType.ListItem))) continue;
                     var r = c.BoundingRectangle;
                     if (r.IsEmpty || r.Width < 6 || r.Height < 6) continue;
                     int x = (int)(r.Left+r.Width/2), y = (int)(r.Top+r.Height/2);

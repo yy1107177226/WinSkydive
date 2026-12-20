@@ -1,141 +1,108 @@
-"""One opt-in, ephemeral Edge window. The model never supplies JS or selectors."""
+"""Bind an interaction to a foreground browser. No profile or cookie access."""
 import ctypes
-import queue
-import threading
-import time
-import uuid
+from ctypes import wintypes
+import os
 
-from .desktop import foreground
+from .desktop import foreground, normalized_to_pixel, user32
 
-# Retain element identity in a Playwright JSHandle, not a page global.
-SCAN = """() => {
- const describe = e => {
-   if (!document.hasFocus() || document.hidden || !e.isConnected ||
-       e.matches(':disabled,[aria-disabled=true]') || e.closest('[inert]')) return null;
-   const r=e.getBoundingClientRect(), x=r.x+r.width/2, y=r.y+r.height/2;
-   if (r.width<6 || r.height<6 || !e.contains(document.elementFromPoint(x,y))) return null;
-   const style=getComputedStyle(e);
-   if (style.visibility!=='visible' || Number(style.opacity)===0) return null;
-   const name=(e.innerText || e.getAttribute('aria-label') || '').trim();
-   if (!name || name.length>80) return null;
-   return {name, role:e.tagName, x, y, url:location.href, href:e.getAttribute('href')};
- };
- const rows=[];
- if (/^https?:$/.test(location.protocol)) {
-   for (const e of Array.from(document.querySelectorAll('button,a[href],[role=button]')).slice(0,800)) {
-     const data=describe(e);
-     if (data) rows.push({e,data});
-     if (rows.length===48) break;
-   }
- }
- return {rows,describe};
-}"""
-LIST = "s=>s.rows.map(({data:{name,role}})=>({name,role}))"
-CLICK = """(s, arg) => {
- const row=s.rows[arg.index];
- if (!row || Date.now()>arg.expires ||
-     JSON.stringify(s.describe(row.e))!==JSON.stringify(row.data)) return false;
- row.e.click();
- return true;
-}"""
+NAMES = {"msedge.exe": "Edge", "chrome.exe": "Chrome", "firefox.exe": "Firefox",
+         "ego.exe": "Ego", "brave.exe": "Brave", "vivaldi.exe": "Vivaldi", "opera.exe": "Opera",
+         "360se.exe": "360 极速浏览器", "360chrome.exe": "360 极速浏览器",
+         "qqbrowser.exe": "QQ 浏览器", "browser.exe": "Chromium"}
+
+if os.name == "nt":
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.QueryFullProcessImageNameW.argtypes = (wintypes.HANDLE, wintypes.DWORD,
+        wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
+    user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+    user32.GetAncestor.restype = wintypes.HWND
+    user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+    for func in (user32.GetWindowTextW, user32.GetClassNameW):
+        func.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+
+
+def identify(hwnd, pid):
+    if not hwnd or not pid or os.name != "nt":
+        return None
+    cls = ctypes.create_unicode_buffer(128)
+    user32.GetClassNameW(hwnd, cls, len(cls))
+    if not cls.value.startswith(("Chrome_WidgetWin_", "MozillaWindowClass")):
+        return None
+    handle = kernel.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return None
+    try:
+        path = ctypes.create_unicode_buffer(2048)
+        length = wintypes.DWORD(len(path))
+        if kernel.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(length)):
+            return NAMES.get(os.path.basename(path.value).lower())
+    finally:
+        kernel.CloseHandle(handle)
+    return None
+
+
+def title(hwnd):
+    buf = ctypes.create_unicode_buffer(1024)
+    user32.GetWindowTextW(hwnd, buf, len(buf))
+    return buf.value
 
 
 class Browser:
-    def __init__(self, notify):
-        self.owner = None
-        self.notify = notify
-        self.jobs = queue.Queue()
-        self.thread = None
+    def __init__(self, owner, name):
+        self.owner, self.name = owner, name
+        self.tab = None
 
-    def open(self):
-        if self.thread and self.thread.is_alive():
-            self.notify("请使用已打开的专用 Edge 窗口。")
+    @classmethod
+    def current(cls):
+        owner = foreground()
+        name = identify(*owner)
+        return cls(owner, name) if name else None
+
+    def bind(self, context):
+        def current():
+            ctx = context()
+            if ctx[:2] != self.owner:
+                raise RuntimeError("浏览器窗口已切换，已取消旧操作。")
+            return (*ctx, title(ctx[0]))
+        return current
+
+    def scroll_center(self, ctx, action):
+        rect = wintypes.RECT()
+        if not user32.GetWindowRect(self.owner[0], ctypes.byref(rect)):
+            raise RuntimeError("无法确定浏览器位置。")
+        w, h = ctx[2:4]
+        left, right = max(0, rect.left), min(w, rect.right)
+        top, bottom = max(0, rect.top), min(h, rect.bottom)
+        if right-left < 80 or bottom-top < 180:
+            raise RuntimeError("请将浏览器移到主屏幕。")
+        return dict(action, x=round(500*(left+right)/(w-1)),
+                    y=round(1000*(top+0.6*(bottom-top))/(h-1)))
+
+    def check_point(self, ctx, action):
+        if action["type"] not in ("click", "move", "scroll"):
             return
-        self.jobs = queue.Queue()
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
+        point = normalized_to_pixel(action["x"], action["y"], *ctx[2:4])
+        child = user32.WindowFromPoint(wintypes.POINT(*point))
+        if not child or user32.GetAncestor(child, 2) != self.owner[0]:
+            raise RuntimeError("目标不在当前浏览器内或已被遮挡，已取消操作。")
 
-    def close(self):
-        self.jobs.put(None)
+    def accept(self, snapshot):
+        if self.tab and self.tab != snapshot.tab:
+            raise RuntimeError("标签页已切换，任务已停止。")
+        if snapshot.tab:
+            self.tab = snapshot.tab
 
-    def _run(self):
-        try:
-            from playwright.sync_api import sync_playwright
-            with sync_playwright() as p:
-                browser = p.chromium.launch(channel="msedge", headless=False,
-                                            chromium_sandbox=True, timeout=12000)
-                page = browser.new_page(no_viewport=True)
-                tag = "WinSkydive-" + uuid.uuid4().hex
-                page.set_content("<title>"+tag+"</title><h2>请在地址栏打开目标网页</h2>")
-                page.bring_to_front()
-                for _ in range(40):
-                    hwnd, pid = foreground()
-                    buf = ctypes.create_unicode_buffer(512)
-                    ctypes.windll.user32.GetWindowTextW(ctypes.c_void_p(hwnd), buf, 512)
-                    if tag in buf.value:
-                        self.owner = hwnd, pid
-                        break
-                    page.wait_for_timeout(50)
-                if not self.owner:
-                    raise RuntimeError()
-                self.notify("专用 Edge 已连接，请在当前标签页打开网页。")
-                try:
-                    self._serve(page)
-                finally:
-                    browser.close()
-        except Exception:
-            self.notify("专用窗口已关闭或连接失败，请检查 Edge 及浏览器组件。")
-        finally:
-            self.owner = None
-
-    def _serve(self, page):
-        handle = batch = None
-        while not page.is_closed():
-            try:
-                job = self.jobs.get(timeout=0.1)
-            except queue.Empty:
-                page.wait_for_timeout(10)
-                continue
-            if job is None:
-                return
-            ctx, row, check, deadline, out = job
-            try:
-                if (time.monotonic() > deadline or foreground() != ctx[:2] or
-                        self.owner != ctx[:2] or len(page.context.pages) != 1):
-                    raise RuntimeError()
-                if row is None:
-                    if handle:
-                        handle.dispose()
-                    batch = uuid.uuid4().hex
-                    handle = page.evaluate_handle(SCAN)
-                    items = handle.evaluate(LIST)
-                    out.put({"D"+str(i): dict(record, index=i, batch=batch)
-                             for i, record in enumerate(items)})
-                else:
-                    if batch != row["batch"]:
-                        raise RuntimeError()
-                    batch = None
-                    check()
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise RuntimeError()
-                    out.put(handle.evaluate(CLICK, dict(index=row["index"],
-                        expires=(time.time()+min(remaining, 0.2))*1000)))
-            except Exception:
-                out.put(None)
-
-    def _call(self, ctx, row=None, check=None):
-        out = queue.Queue()
-        self.jobs.put((ctx, row, check, time.monotonic()+0.45, out))
-        try:
-            return out.get(timeout=0.5)
-        except queue.Empty:
-            return None
-
-    def scan(self, ctx):
-        return self._call(ctx) or {}
-
-    def click(self, ctx, row, check):
-        if self._call(ctx, row, check) is not True:
-            raise RuntimeError("页面变化或未能确认点击结果，请手动核对，未重试")
-        return "已点击网页控件 " + row["name"]
+    def verify(self, ctx, original, row):
+        from .realtime import read_uia
+        if original is None:
+            raise RuntimeError("页面识别超时，请重新下达指令。")
+        if not original.tab and not original.document and row is None:
+            return
+        fresh = read_uia(ctx, web=True)
+        if (original.tab, original.document) != (fresh.tab, fresh.document):
+            raise RuntimeError("当前网页已变化，已取消旧操作。")
+        if row and row not in fresh.values():
+            raise RuntimeError("网页控件已移动或消失，未执行点击。")
