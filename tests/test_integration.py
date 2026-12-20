@@ -61,7 +61,7 @@ class IntegrationTests(unittest.TestCase):
         events = []
         agent = Agent(
             client=client,
-            instruction="打开计算器",
+            instruction="整理当前内容",
             capture_jpeg=lambda: b"fake-jpeg",
             on_event=lambda kind, text="", image=None: events.append((kind, text, image)),
             confirm_callback=None,

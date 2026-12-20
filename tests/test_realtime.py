@@ -34,7 +34,7 @@ class RealtimeTests(unittest.TestCase):
         self.log = []
         self.client = Mock(controls_only=True)
         self.client.decide.side_effect = [answer(key), answer()]
-        self.agent = Agent(self.client, "打开设置", Mock(return_value=jpeg("black")),
+        self.agent = Agent(self.client, "整理页面内容", Mock(return_value=jpeg("black")),
             lambda *event: self.log.append(event), lambda msg: True, stepwise=True,
             context=lambda: CTX, realtime=True, browser=browser, max_steps=2)
         return self.agent
@@ -57,6 +57,47 @@ class RealtimeTests(unittest.TestCase):
         self.assertEqual(send.call_args.args[0]["x"], 640)
         self.assertEqual(self.client.decide.call_args.args[2], white)
         self.assertTrue(agent.frames.closed.is_set())
+
+    def test_foreground_switch_after_action_stops(self):
+        agent = self.make()
+        new_ctx = (30, 40, 1920, 1080)
+        state = {"ctx": CTX, "timer": None}
+        agent.context = lambda: state["ctx"]
+        agent.capture_jpeg = Mock(
+            side_effect=lambda: jpeg("white" if state["ctx"] == new_ctx else "black"))
+        def execute(*args, **kwargs):
+            state["timer"] = threading.Timer(0.15, lambda: state.update(ctx=new_ctx))
+            state["timer"].start()
+            return "ok"
+        with patch("skydive.realtime.read_uia", return_value={"U0": ROW}), \
+                patch("skydive.agent.execute_action", side_effect=execute) as send:
+            agent.run()
+        state["timer"].join(1)
+        self.assertEqual(self.log[-1][0], "stopped", self.log[-1][:2])
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual(self.client.decide.call_count, 1)
+
+    def test_browser_task_blocks_foreground_to_other_app(self):
+        browser = Browser(CTX[:2], "Edge")
+        browser.check_point = Mock()
+        agent = self.make(browser=browser)
+        new_ctx = (30, 40, 1920, 1080)
+        state = {"ctx": CTX, "timer": None}
+        agent.context = lambda: state["ctx"]
+        agent.capture_jpeg = Mock(
+            side_effect=lambda: jpeg("white" if state["ctx"] == new_ctx else "black"))
+        def execute(*args, **kwargs):
+            state["timer"] = threading.Timer(0.15, lambda: state.update(ctx=new_ctx))
+            state["timer"].start()
+            return "ok"
+        with patch("skydive.realtime.read_uia", return_value=self.web()), \
+                patch("skydive.agent.execute_action", side_effect=execute) as send:
+            agent.run()
+        state["timer"].join(1)
+        self.assertEqual(self.log[-1][0], "stopped", self.log[-1][:2])
+        self.assertEqual(send.call_count, 1)
+        self.assertIs(agent.browser, browser)
+        self.assertEqual(self.client.decide.call_count, 1)
 
     def test_moved_control(self):
         agent = self.make()
@@ -188,7 +229,8 @@ class RealtimeTests(unittest.TestCase):
             try:
                 self.assertTrue(started.wait(1))
                 time.sleep(0.22)
-                self.assertGreater(agent.capture_jpeg.call_count,1)
+                self.assertFalse(agent.frames.active.is_set())
+                self.assertGreaterEqual(agent.capture_jpeg.call_count,1)
                 agent.stop()
                 worker.join(0.4)
                 self.assertFalse(worker.is_alive())
@@ -197,12 +239,15 @@ class RealtimeTests(unittest.TestCase):
             send.assert_not_called()
 
     def test_voice_replacement_and_f8(self):
+        self.assertEqual(route("改成下一页"), ("task","下一页"))
         self.assertEqual(route("小飞，改成下一页"), ("task","下一页"))
         app = SkydiveApp.__new__(SkydiveApp)
         app.agent, app.root, app._log = Mock(), Mock(), Mock()
         app._approval, app._closing = None, False
         app.running = app.voice_active = True
         app.task_var, app.start_task = Mock(), Mock()
+        app.voice_auto = Mock()
+        app.voice_auto.get.return_value = True
         app._stop_lock = threading.Lock()
         app._interrupt = 3
         app._handle_voice_command(("task","下一页",3))

@@ -25,14 +25,18 @@ class Frames:
         self.closed = threading.Event()
         self.ready = threading.Condition()
         self.latest = self.before = None
+        self.latest_done = 0.0
+        self.current_ctx = None
         self.after = time.monotonic()
         self.wake = threading.Event()
+        self.active = threading.Event()
+        self.active.set()
         threading.Thread(target=self.produce, daemon=True).start()
 
     def produce(self):
         a = self.agent
         while not self.closed.is_set() and not a.token.is_set():
-            if not a.is_paused():
+            if self.active.is_set() and not a.is_paused():
                 stamp = time.monotonic()
                 generation = a._generation
                 try:
@@ -46,11 +50,17 @@ class Frames:
                 if data and not a.is_paused() and generation == a._generation:
                     with self.ready:
                         self.latest = stamp, generation, ctx, data, sample
+                        self.latest_done = time.monotonic()
                         self.ready.notify_all()
-            self.wake.wait(0.065 if self.before is not None else 0.16)
+                wait = 0.03 if self.before is not None else 0.05
+            else:
+                wait = 0.12
+            self.wake.wait(wait)
             self.wake.clear()
 
     def next(self, ctx, generation):
+        self.active.set()
+        self.wake.set()
         deadline = time.monotonic() + 2
         last = None
         last_stamp = -1
@@ -61,12 +71,14 @@ class Frames:
                     return None
                 if self.latest:
                     stamp, gen, target, data, sample = self.latest
-                    if (stamp != last_stamp and stamp >= self.after and target == ctx and gen == generation
-                            and time.monotonic() - stamp < 0.45):
-                        if (self.before is None or stamp - self.after > 0.38 or
+                    if (stamp != last_stamp and stamp >= self.after and gen == generation
+                            and time.monotonic() - stamp < max(0.45, self.latest_done - stamp + 0.15)):
+                        if (self.before is None or stamp - self.after > 0.25 or
                                 (seen and not changed(last, sample))):
                             self.current = sample
+                            self.current_ctx = target
                             self.before = None
+                            self.active.clear()
                             return data
                         seen |= changed(self.before, sample)
                         last = sample
@@ -77,6 +89,7 @@ class Frames:
     def acted(self):
         self.after = time.monotonic()
         self.before = self.current
+        self.active.set()
         self.wake.set()
 
 

@@ -44,7 +44,7 @@ class RecordingConfirm:
 
 
 class AgentTests(unittest.TestCase):
-    def run_agent(self, outputs, instruction="打开记事本", stepwise=False, confirm=None, max_steps=15,
+    def run_agent(self, outputs, instruction="整理当前内容", stepwise=False, confirm=None, max_steps=15,
                   sleep=lambda _s: None, capture=lambda: b"jpeg"):
         events = []
         client = ScriptedClient(outputs)
@@ -126,7 +126,7 @@ class AgentTests(unittest.TestCase):
 
         events = []
         client = ScriptedClient([raw_action({"type": "click", "x": 10, "y": 10})])
-        agent = Agent(client, "打开记事本", lambda: b"jpeg", lambda k, t="", i=None: events.append((k, t, i)),
+        agent = Agent(client, "整理当前内容", lambda: b"jpeg", lambda k, t="", i=None: events.append((k, t, i)),
                       confirm, stepwise=True, sleep=lambda _s: None)
         holder["agent"] = agent
         with patch("skydive.agent.execute_action") as execute:
@@ -204,7 +204,7 @@ class AgentTests(unittest.TestCase):
     def test_pause_blocks_steps_until_resume(self):
         events = []
         client = ScriptedClient([raw_action(None, done=True, message="完成")])
-        agent = Agent(client, "打开记事本", lambda: b"jpeg",
+        agent = Agent(client, "整理当前内容", lambda: b"jpeg",
                       lambda k, t="", i=None: events.append((k, t, i)), None, sleep=lambda _s: None)
         agent.pause()
         self.assertTrue(agent.is_paused())
@@ -226,7 +226,7 @@ class AgentTests(unittest.TestCase):
     def test_stop_unblocks_paused_agent(self):
         events = []
         client = ScriptedClient([raw_action(None, done=True)])
-        agent = Agent(client, "打开记事本", lambda: b"jpeg",
+        agent = Agent(client, "整理当前内容", lambda: b"jpeg",
                       lambda k, t="", i=None: events.append((k, t, i)), None, sleep=lambda _s: None)
         agent.pause()
         thread = threading.Thread(target=agent.run, daemon=True)

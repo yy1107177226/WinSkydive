@@ -1,13 +1,17 @@
 import queue
+import re
 import threading
 import time
 from types import SimpleNamespace
 
-from .live import shortcut
+from .navigation import navigate
+from .live import click_target, shortcut
 from .realtime import Frames, Targets
 
 from .desktop import (
     execute_action,
+    execute_launch,
+    minimize_target,
     is_blocked_task,
     requires_confirmation,
     validate_action,
@@ -47,6 +51,7 @@ class Agent:
         self.preflight = preflight
         self._generation = 0
         self._action_generation = None
+        self.authorize_model = None
         self.client = client
         self.instruction = (instruction or "").strip()
         self.capture_jpeg = capture_jpeg
@@ -134,6 +139,24 @@ class Agent:
         if self.browser and action["type"] == "scroll":
             action = self.browser.scroll_center(self._snapshot_context, action)
         self._checkpoint()
+        if action["type"] == "minimize":
+            minimize_target(self._snapshot_context)
+            self._emit("done", "已向当前窗口发送最小化请求。")
+            return
+        if action["type"] == "navigate":
+            self._emit("status", "已请求默认浏览器打开网址，正在核对页面地址…")
+            if navigate(action["url"], self.token):
+                self._emit("done", "已核对浏览器当前页面地址。")
+            elif self.token.is_set():
+                raise Cancelled
+            else:
+                self._emit("stopped", "已请求打开网址，未能核实页面地址，请查看浏览器。")
+            return
+        if action["type"] == "launch":
+            summary = execute_launch(action)
+            self._emit("action", "本机：" + summary)
+            self._emit("done", "本机操作完成，未调用模型。")
+            return
         confirm, reason = requires_confirmation(self.instruction, self.stepwise,
             SimpleNamespace(action=action, risk="safe", risk_reason=""))
         if confirm and not self._confirm(reason + "\n" + _describe(action)):
@@ -148,6 +171,43 @@ class Agent:
                                  sleep=self._pause, checkpoint=self._checkpoint)
         self._emit("action", "本机：" + summary)
         self._emit("done", "本机操作完成，未调用模型。")
+
+    def _local_click(self, target_name):
+        if not self.context:
+            return False
+        self._wait_if_paused()
+        self._snapshot_context = self.context()
+        self._action_generation = self._generation
+        targets = Targets(self._snapshot_context, self.browser)
+        try:
+            offered = targets.public(lambda: self.token.is_set())
+        except Exception:
+            return False
+        wanted = target_name.strip().casefold()
+        clickable = {"Button", "Hyperlink", "CheckBox", "MenuItem", "TabItem", "RadioButton"}
+        rows = [(key, row) for key, row in targets.items.items()
+                if key in offered and row["role"] in clickable and row["name"].strip().casefold() == wanted]
+        if len(rows) != 1:
+            return False
+        key, row = rows[0]
+        raw, row = targets.resolve({"type": "click", "target": key}, offered)
+        action = validate_action(raw)
+        confirm, reason = requires_confirmation(self.instruction + " " + row["name"],
+            self.stepwise, SimpleNamespace(action=action, risk="safe", risk_reason=""))
+        if confirm and not self._confirm(reason + "\n单击控件 " + row["name"]):
+            raise Cancelled
+        self._checkpoint()
+        targets.verify(row)
+        if self.preflight:
+            self.preflight(action, None)
+        if self.browser:
+            self.browser.check_point(self._snapshot_context, action)
+        self._checkpoint()
+        summary = execute_action(action, self.instruction, self.stepwise, None,
+                                 sleep=self._pause, checkpoint=self._checkpoint)
+        self._emit("action", "本机：" + summary)
+        self._emit("done", "本机操作完成，未调用模型。")
+        return True
 
     def run(self):
         try:
@@ -172,10 +232,17 @@ class Agent:
         if direct:
             self._local(direct)
             return
+        target_name = click_target(self.instruction)
+        if target_name and self._local_click(target_name):
+            return
         if self.client is None:
-            self._emit("error", "模型客户端未配置。")
+            self._emit("error", "未找到唯一的同名可点击控件，且模型客户端未配置。" if target_name
+                       else "模型客户端未配置。")
             return
 
+        if self.authorize_model and not self.authorize_model():
+            return
+        pinned = self.context()[:2] if self.realtime and self.context else None
         invalid_streak = 0
         previous = None
         if self.realtime:
@@ -189,12 +256,18 @@ class Agent:
                 self._action_generation = None
                 generation = self._generation
                 self._snapshot_context = self.context() if self.context else None
+                if pinned and self._snapshot_context[:2] != pinned:
+                    raise Cancelled
                 started = self.now()
                 targets = Targets(self._snapshot_context, self.browser) if self.frames else None
                 screenshot = (self.frames.next(self._snapshot_context, generation)
                               if self.frames else self.capture_jpeg())
+                if self.frames and self.frames.current_ctx and self.frames.current_ctx != self._snapshot_context:
+                    raise Cancelled
                 controls = targets.public(lambda: self.token.is_set() or generation != self._generation) if targets else None
                 captured = self.now()
+            except Cancelled:
+                raise
             except Exception as exc:
                 self._emit("error", f"无法捕获屏幕：{exc}")
                 return
@@ -246,8 +319,13 @@ class Agent:
             if result.message:
                 self._emit("assistant", result.message)
 
-            if result.done:
-                self._emit("done", result.message or "任务已完成。")
+            if result.done or (result.action or {}).get("type") == "finish":
+                result.message = result.message or (result.action or {}).get("message", "")
+                if getattr(result, "handoff", False) or re.search(
+                        r"无法|未能|失败|需要你|请您|请手动|请先|请提供|请打开|请登录|请确认", result.message or ""):
+                    self._emit("stopped", result.message or "需要用户接手。")
+                else:
+                    self._emit("done", "模型反馈（未独立核验）：" + (result.message or "任务结束。"))
                 return
 
             self._wait_if_paused()
@@ -318,9 +396,6 @@ class Agent:
             self._emit("action", "执行：" + description)
             self.history.append({"decision": _raw_decision(result), "result": summary})
             self.history = self.history[-6:]
-            if action["type"] == "finish":
-                self._emit("done", summary)
-                return
             if self.frames:
                 self.frames.acted()
             elif self.sleep is time.sleep:

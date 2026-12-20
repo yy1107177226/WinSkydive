@@ -21,6 +21,24 @@ class Controls {
         var queue = new Queue<AutomationElement>();
         var root = AutomationElement.FromHandle(hwnd);
         bool web = args.Length > 1 && args[1] == "web";
+        if (args.Length > 1 && args[1] == "url") {
+            var docs = root.FindAll(TreeScope.Descendants, new AndCondition(
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document),
+                new PropertyCondition(AutomationElement.IsOffscreenProperty, false)));
+            if (docs.Count != 1) return 1;
+            foreach (AutomationElement doc in docs) {
+                object pattern;
+                if (!doc.TryGetCurrentPattern(ValuePattern.Pattern, out pattern)) continue;
+                Uri url;
+                if (!Uri.TryCreate(((ValuePattern)pattern).Current.Value, UriKind.Absolute, out url)
+                    || url.Scheme != "https" || url.UserInfo.Length != 0) continue;
+                if (GetForegroundWindow() != hwnd) return 1;
+                Console.OutputEncoding = new UTF8Encoding(false);
+                Console.Write(url.GetLeftPart(UriPartial.Path));
+                return 0;
+            }
+            return 1;
+        }
         if (web) {
             // Never return browser chrome, other tabs, URLs or input values to the model.
             var selected = root.FindFirst(TreeScope.Descendants, new AndCondition(

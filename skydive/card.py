@@ -31,12 +31,14 @@ BTN_RECTS = {
 }
 BUTTON_RADIUS = 16
 TASK_STATE_LABELS = {
+    "draft": "待执行",
     "running": "执行中",
     "paused": "已暂停",
     "stopping": "停止中",
 }
 
-CARD_ALPHA = 242
+CARD_ALPHA = 211
+HISTORY_H = 122
 PILL_ALPHA = 250
 
 CARD_BORDER = (185, 204, 236)
@@ -187,8 +189,37 @@ def _draw_pill(image, rect, top, bottom, border, radius=BUTTON_RADIUS):
     )
 
 
+def _history_pixels(rows):
+    """Render separately so audio meter frames never cache transcript text."""
+    s = 2
+    image = Image.new("RGBA", (CARD_W*s, HISTORY_H*s))
+    draw = ImageDraw.Draw(image)
+    top = HISTORY_H - 36 - 27*len(rows)
+    draw.rounded_rectangle((86*s, top*s, 472*s, (HISTORY_H-1)*s), radius=16*s,
+                           fill=(249, 252, 255, 238), outline=(190, 207, 222, 240), width=s)
+    small = _font("msyh.ttc", 11*s)
+    normal = _font("msyh.ttc", 13*s)
+    draw.text((104*s, (top+16)*s), "最近语音", font=_font("msyhbd.ttc", 11*s),
+              fill="#087D72", anchor="lm")
+    draw.text((454*s, (top+16)*s), "收起  ×", font=small, fill="#586880", anchor="rm")
+    for i, (stamp, phrase) in enumerate(rows):
+        y = (top + 41 + 27*i)*s
+        draw.text((104*s, y), stamp, font=small, fill="#607489", anchor="lm")
+        text = " ".join(phrase.split())
+        if normal.getlength(text) > 294*s:
+            text = text[:48]
+            while text and normal.getlength(text + "…") > 294*s:
+                text = text[:-1]
+            text += "…"
+        draw.text((154*s, y), text, font=normal, anchor="lm",
+                  fill="#087D72" if i == 0 else "#364357")
+    return image.convert("RGBa").resize((CARD_W, HISTORY_H), Image.Resampling.BOX).tobytes("raw", "BGRa")
+
+
 def _render_premultiplied(state):
-    voice_active, hover, pressed, status_color, task_state, pulse = state
+    voice_active, hover, pressed, status_color, task_state, pulse, *voice = state
+    phase, level = voice or ("listening", 0)
+    listening = voice_active and task_state == "idle"
     s = _SS
     width, height = CARD_W * s, CARD_H * s
     image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
@@ -200,22 +231,35 @@ def _render_premultiplied(state):
         fill=(255, 255, 255, CARD_ALPHA), outline=CARD_BORDER + (255,), width=s,
     )
     fx0, fy0, fx1, fy1 = FIELD_RECT
-    field_border = RUNNING_FIELD_BORDER if task_state in ("running", "paused") else FIELD_BORDER
+    field_border = RUNNING_FIELD_BORDER if task_state in ("running", "paused", "draft") else FIELD_BORDER
     draw.rounded_rectangle(
         [fx0 * s, fy0 * s, fx1 * s - 1, fy1 * s - 1], radius=FIELD_RADIUS * s,
         fill=(255, 255, 255, 255), outline=field_border + (255,), width=s,
     )
 
     dot = _hex_rgb(status_color)
-    if task_state == "running":
+    if listening:
+        ink = "#087D72" if phase != "loading" else OVERLAY_LABEL
+        for i, scale in enumerate((1, 2, 3, 2, 1)):
+            x = 23 + 4 * i
+            h = 1.5 + scale * level * .65
+            draw.rounded_rectangle((x*s, (44-h)*s, (x+2.5)*s, (44+h)*s),
+                                   radius=s, fill=_hex_rgb(ink) + (255,))
+    elif task_state == "running":
         cx, cy = 32, 44
         radius = (4.2, 5.3, 6.1, 5.3)[pulse % 4]
         draw.ellipse([(cx - radius) * s, (cy - radius) * s, (cx + radius) * s, (cy + radius) * s],
                      fill=dot + (255,))
     else:
         draw.ellipse([27 * s, 39 * s, 37 * s - 1, 49 * s - 1], fill=dot + (255,))
-    if task_state in TASK_STATE_LABELS:
-        label_color = {"running": OVERLAY_ACCENT_LIGHT, "paused": "#B7791F"}.get(task_state, OVERLAY_LABEL)
+    if listening:
+        label = {"loading": "启动中", "listening": "监听中", "partial": "识别中"}[phase]
+        if hover == "history":
+            label = "历史"
+        draw.text((47*s, 44*s), label, font=_font("msyhbd.ttc", 11*s),
+                  fill=_hex_rgb(ink) + (255,), anchor="lm")
+    elif task_state in TASK_STATE_LABELS:
+        label_color = {"running": OVERLAY_ACCENT_LIGHT, "draft": OVERLAY_ACCENT_LIGHT, "paused": "#B7791F"}.get(task_state, OVERLAY_LABEL)
         draw.text((47 * s, 44 * s), TASK_STATE_LABELS[task_state], font=_font("msyhbd.ttc", round(11 * s)),
                   fill=_hex_rgb(label_color) + (255,), anchor="lm")
     else:
@@ -246,9 +290,9 @@ def _render_premultiplied(state):
 
     draw = ImageDraw.Draw(image)
     bold = _font("msyhbd.ttc", round(13 * s))
-    label = "停止" if voice_active else "开始"
+    label = "停止监听" if voice_active else "开始"
     ax, ay, aw, ah = action_rect
-    draw.text(((ax + aw / 2) * s, (ay + ah / 2) * s - s), label, font=bold,
+    draw.text(((ax + aw / 2) * s, (ay + ah / 2) * s - s), label, font=_font("msyhbd.ttc", 12*s) if voice_active else bold,
               fill=_hex_rgb(fg) + (255,), anchor="mm")
     sx, sy, sw, sh = BTN_RECTS["settings"]
     draw.text(((sx + sw / 2) * s, (sy + sh / 2) * s - s), "设置", font=bold,
@@ -332,6 +376,7 @@ class OverlayCard:
         self.x, self.y = int(x), int(y)
         self.width, self.height = CARD_W, CARD_H
         self._voice_active = False
+        self._voice_phase, self._level = "loading", 0
         self._task_state = "idle"
         self._pulse = 0
         self._status_color = OVERLAY_IDLE
@@ -342,6 +387,10 @@ class OverlayCard:
         self._drag_start_cursor = (0, 0)
         self._drag_start_window = (self.x, self.y)
         self._cache = {}
+        self._history = []
+        self._history_until = 0
+        self._history_frame = None
+        self._callbacks["history"] = self._toggle_history
         self._pending = []
         self._destroyed = False
         self._mem_dc = None
@@ -377,6 +426,9 @@ class OverlayCard:
     def _drain_events(self):
         if self._destroyed:
             return
+        if self._history_frame and time.monotonic() >= self._history_until:
+            self._history_frame = None
+            self.refresh()
         pending, self._pending = self._pending, []
         for callback in pending:
             try:
@@ -419,7 +471,7 @@ class OverlayCard:
         ex_style = _WS_EX_LAYERED | _WS_EX_TOPMOST | _WS_EX_TOOLWINDOW | _WS_EX_NOACTIVATE
         hwnd = _user32.CreateWindowExW(
             ex_style, class_name, "WinSkydive", _WS_POPUP,
-            self.x, self.y, CARD_W, CARD_H, None, None, wc.hInstance, None,
+            self.x, self.y - HISTORY_H, CARD_W, CARD_H + HISTORY_H, None, None, wc.hInstance, None,
         )
         if not hwnd:
             raise ctypes.WinError(ctypes.get_last_error())
@@ -431,7 +483,7 @@ class OverlayCard:
         bmi = _BITMAPINFOHEADER()
         bmi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
         bmi.biWidth = CARD_W
-        bmi.biHeight = -CARD_H
+        bmi.biHeight = -(CARD_H + HISTORY_H)
         bmi.biPlanes = 1
         bmi.biBitCount = 32
         bmi.biCompression = 0
@@ -445,9 +497,14 @@ class OverlayCard:
         self._old_bitmap = _gdi32.SelectObject(self._mem_dc, self._dib)
 
     def _present(self, premultiplied_bytes):
-        ctypes.memmove(self._bits, premultiplied_bytes, len(premultiplied_bytes))
+        offset = CARD_W * HISTORY_H * 4
+        if self._history_frame:
+            ctypes.memmove(self._bits, self._history_frame, offset)
+        else:
+            ctypes.memset(self._bits, 0, offset)
+        ctypes.memmove(self._bits.value + offset, premultiplied_bytes, len(premultiplied_bytes))
         src = wintypes.POINT(0, 0)
-        size = wintypes.SIZE(CARD_W, CARD_H)
+        size = wintypes.SIZE(CARD_W, CARD_H + HISTORY_H)
         blend = _BLENDFUNCTION(0, 0, 255, 1)
         ok = _user32.UpdateLayeredWindow(
             self._hwnd, self._screen_dc, None, ctypes.byref(size),
@@ -457,7 +514,7 @@ class OverlayCard:
             _user32.ShowWindow(self._hwnd, _SW_SHOWNOACTIVATE)
             self._shown = True
             _user32.SetWindowPos(
-                self._hwnd, _HWND_TOPMOST, self.x, self.y, 0, 0,
+                self._hwnd, _HWND_TOPMOST, self.x, self.y - HISTORY_H, 0, 0,
                 _SWP_NOSIZE | _SWP_NOACTIVATE,
             )
             if ok:
@@ -493,14 +550,39 @@ class OverlayCard:
     def field_width(self):
         return self._field_size[0]
 
+    def remember_voice(self, phrase):
+        self._history.insert(0, (time.strftime("%H:%M"), phrase))
+        del self._history[3:]
+        self._history_until = time.monotonic() + 6
+        self._history_frame = None
+        self._root.after_idle(self.refresh)
+
+    def _toggle_history(self):
+        self._history_until = 0 if self._history_frame else time.monotonic() + 15
+        self.refresh()
+
     def set_voice_active(self, active):
+        if not active:
+            self._history.clear()
+            self._history_until = 0
         self._voice_active = bool(active)
+        self._voice_phase, self._level = "loading", 0
         self._hover = None
         self._pressed = None
         self.refresh()
 
+    def set_meter(self, level):
+        self._level = level
+        if self._voice_active and self._task_state == "idle":
+            self.refresh()
+
+    def set_voice_phase(self, phase):
+        if phase != self._voice_phase:
+            self._voice_phase = phase
+            self.refresh()
+
     def set_task_state(self, state):
-        if state not in ("idle", "running", "paused", "stopping"):
+        if state not in ("idle", "draft", "running", "paused", "stopping"):
             raise ValueError(state)
         if state == self._task_state:
             return
@@ -508,7 +590,7 @@ class OverlayCard:
         self._pulse = 0
         self._hover = None
         self._pressed = None
-        width = FIELD_WINDOW_EXEC_WIDTH if state != "idle" else FIELD_WINDOW_RECT[2]
+        width = FIELD_WINDOW_EXEC_WIDTH if state in ("running", "paused", "stopping") else FIELD_WINDOW_RECT[2]
         self._set_field_width(width)
         self.refresh()
 
@@ -526,12 +608,24 @@ class OverlayCard:
 
     def set_status_color(self, color):
         self._status_color = color
-        self.refresh()
+        if not (self._voice_active and self._task_state == "idle"):
+            self.refresh()
 
     def refresh(self):
+        if self._destroyed:
+            return
+        if (self._history and self._task_state in ("idle", "draft")
+                and time.monotonic() < self._history_until):
+            if self._history_frame is None:
+                self._history_frame = _history_pixels(self._history)
+        else:
+            self._history_frame = None
         pressed = self._pressed if self._pressed == self._hover else None
         pulse = self._pulse if self._task_state == "running" else 0
         key = (self._voice_active, self._hover, pressed, self._status_color, self._task_state, pulse)
+        if self._voice_active and self._task_state == "idle":
+            # The meter replaces the status dot, so its color is irrelevant here.
+            key = (*key[:3], OVERLAY_IDLE, *key[4:], self._voice_phase, self._level)
         frame = self._cache.get(key)
         if frame is None:
             frame = _render_premultiplied(key)
@@ -541,6 +635,10 @@ class OverlayCard:
         self._present(frame)
 
     def hit_button(self, x, y):
+        if (self._history_frame and y < 0) or (
+                self._history and self._task_state in ("idle", "draft")
+                and _in_rect((18, 28, 65, 32), x, y)):
+            return "history"
         if not self._voice_active:
             if _in_rect(BTN_RECTS["start"], x, y):
                 return "start"
@@ -596,7 +694,7 @@ class OverlayCard:
 
     @staticmethod
     def _coords(lparam):
-        return ctypes.c_short(lparam & 0xFFFF).value, ctypes.c_short((lparam >> 16) & 0xFFFF).value
+        return ctypes.c_short(lparam & 0xFFFF).value, ctypes.c_short((lparam >> 16) & 0xFFFF).value - HISTORY_H
 
     def _on_mouse_move(self, lparam):
         if self._dragging:
@@ -607,7 +705,7 @@ class OverlayCard:
             self.x = self._drag_start_window[0] + dx
             self.y = self._drag_start_window[1] + dy
             _user32.SetWindowPos(
-                self._hwnd, _HWND_TOPMOST, self.x, self.y, 0, 0, _SWP_NOSIZE | _SWP_NOACTIVATE,
+                self._hwnd, _HWND_TOPMOST, self.x, self.y - HISTORY_H, 0, 0, _SWP_NOSIZE | _SWP_NOACTIVATE,
             )
             self._raise_field()
             return
@@ -643,7 +741,7 @@ class OverlayCard:
         _user32.GetWindowRect(self._hwnd, ctypes.byref(rect))
         self._dragging = True
         self._drag_start_cursor = (point.x, point.y)
-        self._drag_start_window = (rect.left, rect.top)
+        self._drag_start_window = (rect.left, rect.top + HISTORY_H)
         _user32.SetCapture(self._hwnd)
 
     def _on_lbutton_up(self, lparam):
@@ -671,7 +769,7 @@ class OverlayCard:
             _user32.GetCursorPos(ctypes.byref(point))
             rect = wintypes.RECT()
             _user32.GetWindowRect(self._hwnd, ctypes.byref(rect))
-            x, y = point.x - rect.left, point.y - rect.top
+            x, y = point.x - rect.left, point.y - rect.top - HISTORY_H
             button = self.hit_button(x, y)
             if button is not None:
                 cursor = self._cursors["hand"]

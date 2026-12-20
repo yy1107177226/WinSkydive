@@ -4,10 +4,13 @@ import math
 import os
 import re
 import sys
+import shutil
 import threading
 import time
 from ctypes import wintypes
 from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
 
 from PIL import ImageGrab
 
@@ -92,6 +95,10 @@ if IS_WINDOWS:
         ]
 
     user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetDesktopWindow.restype = wintypes.HWND
+    user32.GetShellWindow.restype = wintypes.HWND
+    user32.ShowWindowAsync.argtypes = (wintypes.HWND, ctypes.c_int)
+    user32.ShowWindowAsync.restype = wintypes.BOOL
     user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
     user32.GetWindowThreadProcessId.restype = wintypes.DWORD
     user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
@@ -268,6 +275,177 @@ class ScreenMetrics:
         if IS_WINDOWS:
             return type(self)(0, 0, user32.GetSystemMetrics(0), user32.GetSystemMetrics(1))
         return type(self)(0, 0, self.width, self.height)
+
+
+_LAUNCH_VERB = re.compile(
+    r"^(?:(?:请|麻烦|帮我|请帮我|麻烦帮我|你可以|能不能)[，,\s]*)*"
+    r"(?:打开|启动|运行)(?:一下)?(?P<name>.+?)[。.!！?？]*$"
+)
+_LAUNCH_SKIP = ("卸载", "uninstall", "帮助", "help", "readme", "manual", "手册", "说明",
+                "更新", "update", "升级", "upgrade", "error", "reporter", "recovery",
+                "release notes", "配置", "诊断", "command", "powershell", "cmd",
+                "registry", "注册表", "task scheduler", "event viewer")
+_LAUNCH_ALIASES = {
+    "浏览器": ("Microsoft Edge", "Google Chrome", "msedge.exe", "chrome.exe"),
+    "默认浏览器": ("Microsoft Edge", "Google Chrome", "msedge.exe", "chrome.exe"),
+    "edge": ("Microsoft Edge", "msedge.exe"),
+    "microsoftedge": ("Microsoft Edge", "msedge.exe"),
+    "微软浏览器": ("Microsoft Edge", "msedge.exe"),
+    "chrome": ("Google Chrome", "chrome.exe"),
+    "googlechrome": ("Google Chrome", "chrome.exe"),
+    "谷歌浏览器": ("Google Chrome", "chrome.exe"),
+    "记事本": ("Notepad", "记事本", "notepad.exe"),
+    "notepad": ("Notepad", "notepad.exe"),
+    "计算器": ("Calculator", "计算器", "calc.exe"),
+    "calculator": ("Calculator", "calc.exe"),
+    "设置": ("ms-settings:",),
+    "windows设置": ("ms-settings:",),
+    "系统设置": ("ms-settings:",),
+    "资源管理器": ("文件资源管理器", "File Explorer", "explorer.exe"),
+    "文件资源管理器": ("文件资源管理器", "File Explorer", "explorer.exe"),
+    "我的电脑": ("此电脑", "explorer.exe"),
+    "此电脑": ("此电脑", "explorer.exe"),
+    "画图": ("画图", "Paint", "mspaint.exe"),
+    "微信": ("微信",),
+    "企业微信": ("企业微信",),
+    "抖音": ("抖音",),
+    "qq": ("QQ",),
+    "网易云": ("网易云音乐",),
+    "剪映": ("剪映专业版",),
+    "网盘": ("百度网盘",),
+}
+
+
+def _clean_name(value):
+    return re.sub(r"[\s\-_()（）【】\[\]·]+", "", (value or "").casefold())
+
+
+@lru_cache(maxsize=1)
+def _launch_links():
+    if not IS_WINDOWS:
+        return {}
+    roots = []
+    for base, tail in ((os.environ.get("APPDATA"), r"Microsoft\Windows\Start Menu\Programs"),
+                       (os.environ.get("ProgramData"), r"Microsoft\Windows\Start Menu\Programs"),
+                       (Path.home(), "Desktop"),
+                       (os.environ.get("PUBLIC"), "Desktop")):
+        if base:
+            root = Path(base) / tail
+            if root.is_dir():
+                roots.append(root)
+    skipped_dirs = {"startup", "administrative tools", "system tools", "accessibility"}
+    links = {}
+    for root in roots:
+        try:
+            paths = list(root.rglob("*.lnk"))
+        except OSError:
+            continue
+        for path in paths:
+            try:
+                parents = {part.casefold() for part in path.relative_to(root).parts[:-1]}
+            except ValueError:
+                continue
+            if parents & skipped_dirs:
+                continue
+            stem = path.stem.strip()
+            cleaned = _clean_name(stem)
+            if len(cleaned) < 2 or len(cleaned) > 40:
+                continue
+            low = stem.casefold()
+            if cleaned == "run" or any(word.casefold() in low for word in _LAUNCH_SKIP):
+                continue
+            links.setdefault(cleaned, str(path))
+    return links
+
+
+def _link_for(term):
+    key = _clean_name(term)
+    links = _launch_links()
+    if key in links:
+        return links[key], Path(links[key]).stem
+    return None
+
+
+def _find_exe(name):
+    found = shutil.which(name)
+    if found:
+        return found
+    windir = Path(os.environ.get("WINDIR", r"C:\Windows"))
+    fixed = {
+        "notepad.exe": windir / "System32" / "notepad.exe",
+        "calc.exe": windir / "System32" / "calc.exe",
+        "mspaint.exe": windir / "System32" / "mspaint.exe",
+        "explorer.exe": windir / "explorer.exe",
+    }
+    if name in fixed and fixed[name].is_file():
+        return str(fixed[name])
+    if name == "msedge.exe":
+        bases = (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles"),
+                 os.environ.get("LOCALAPPDATA"))
+        leaf = r"Microsoft\Edge\Application\msedge.exe"
+    elif name == "chrome.exe":
+        bases = (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"),
+                 os.environ.get("LOCALAPPDATA"))
+        leaf = r"Google\Chrome\Application\chrome.exe"
+    else:
+        return None
+    for base in bases:
+        if base:
+            path = Path(base) / leaf
+            if path.is_file():
+                return str(path)
+    return None
+
+
+def resolve_launch(text):
+    """Resolve a small spoken launch command to a Start Menu shortcut or system executable."""
+    if not IS_WINDOWS:
+        return None
+    cleaned = (text or "").strip(' \t\r\n，,。.!！?？')
+    match = _LAUNCH_VERB.fullmatch(cleaned)
+    if not match:
+        return None
+    name = re.sub(r"(?:一下|吧)$", "", match.group("name").strip(' \t\r\n，,。.!！?？')).strip()
+    if len(name) < 2 or len(name) > 30 or ".." in name or any(ch in name for ch in '\\/:*?"<>|'):
+        return None
+    key = _clean_name(name)
+    if not key:
+        return None
+    candidates = _LAUNCH_ALIASES.get(key, (name,))
+    for candidate in candidates:
+        if candidate.startswith("ms-settings:"):
+            return {"type": "launch", "target": candidate, "name": "Windows 设置"}
+        if candidate.casefold().endswith(".exe"):
+            path = _find_exe(candidate)
+            if path:
+                return {"type": "launch", "target": path, "name": name}
+            continue
+        found = _link_for(candidate)
+        if found:
+            path, display = found
+            return {"type": "launch", "target": path, "name": display}
+    return None
+
+
+def execute_launch(action):
+    target = action.get("target") if isinstance(action, dict) else None
+    if not isinstance(target, str) or not target or len(target) > 512:
+        raise ValueError("启动目标无效")
+    if target.startswith("ms-settings:"):
+        pass
+    elif target.lower().endswith((".lnk", ".exe")):
+        if not os.path.isfile(target):
+            raise RuntimeError("应用或快捷方式不存在")
+    else:
+        raise ValueError("不支持的启动目标")
+    if not IS_WINDOWS:
+        raise RuntimeError("启动应用仅支持 Windows")
+    starter = getattr(os, "startfile", None)
+    if starter is None:
+        raise RuntimeError("启动应用仅支持 Windows")
+    starter(target)
+    name = action.get("name") or os.path.splitext(os.path.basename(target))[0]
+    return "已打开 " + name
 
 
 def validate_action(action):
@@ -497,6 +675,16 @@ def window_pid(hwnd):
 def foreground():
     hwnd = user32.GetForegroundWindow()
     return hwnd, window_pid(hwnd)
+
+
+def minimize_target(target):
+    if not target or not target[0] or not target[1] or target[1] == os.getpid():
+        raise RuntimeError("没有可最小化的目标窗口。")
+    hwnd = target[0]
+    if hwnd in (user32.GetDesktopWindow(), user32.GetShellWindow()) or foreground() != target[:2]:
+        raise RuntimeError("当前窗口已变化或无法最小化。")
+    if not user32.ShowWindowAsync(wintypes.HWND(hwnd), 6):  # SW_MINIMIZE
+        raise RuntimeError("窗口未接受最小化请求。")
 
 
 def own_target(pt):
