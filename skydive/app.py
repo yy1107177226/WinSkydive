@@ -12,6 +12,9 @@ from urllib.parse import urlsplit
 from PIL import Image, ImageTk
 
 from .agent import Agent
+from .gemini_live import LiveAgent
+from .takeover import Takeover
+from .sequences import local_plan
 from .browser import Browser, identify
 from .card import (
     CARD_H, CARD_W, OverlayCard, OVERLAY_ACCENT_LIGHT, OVERLAY_ERROR, OVERLAY_FIELD,
@@ -19,9 +22,10 @@ from .card import (
 )
 from .config import sharing_allowed, remember_sharing, forget_sharing
 from .config import clear_api_key, load_api_key, load_config, save_api_key, save_config
+from .conversation import Conversation, FOLLOW_UP, NEW_SESSION, can_remember
 from .desktop import StopHotkey, capture_primary_jpeg
 from .logbook import append_log, log_path, read_recent_entries
-from .model import OpenAICompatibleClient, env_for, origin
+from .model import InvalidModelOutput, ModelError, OpenAICompatibleClient, chat_endpoint, env_for, origin
 from .live import LiveListener as VoiceListener, VoiceRuntime, click_target, shortcut
 from .local_model import (
     BASE_URL as LOCAL_BASE_URL, MODEL_ID as LOCAL_MODEL_ID, LocalServer,
@@ -99,14 +103,20 @@ class SkydiveApp:
         self._stop_lock = threading.Lock()
         self._pending_voice = None
         self.controls_only = tk.BooleanVar(value=False)
+        self.conversation_enabled = tk.BooleanVar(value=True)
+        self.conversation = Conversation()
+        self._turn_session = None
         self.browser_status = tk.StringVar(value="浏览器自动识别")
         self._loaded_origin = None
         self._approval = None
+        self._takeover = None
+        self._taken_over = False
         self.voice_auto = tk.BooleanVar(value=True)
         self.fast_endpoint = tk.BooleanVar(value=True)
         self._preview_image = None
         self._last_preview = None
         self._last_terminal = None
+        self._discard_events = False
         self._log_write_warned = False
         self._max_steps = 15
         self.profiles = []
@@ -115,6 +125,8 @@ class SkydiveApp:
         self.base_url_var = tk.StringVar()
         self.model_var = tk.StringVar()
         self.api_key_var = tk.StringVar()
+        self.live_key = tk.StringVar()
+        self.live_banner = None
         self.stepwise_var = tk.BooleanVar(value=False)
         self.remember_key_var = tk.BooleanVar(value=True)
         self.max_steps_var = tk.StringVar(value="15")
@@ -134,7 +146,13 @@ class SkydiveApp:
         self._configure_style()
         self._build_ui()
         self.base_url_var.trace_add("write", self._origin_changed)
+        self.controls_only.trace_add("write", self._refresh_sharing)
         self._load_settings()
+        self._conversation_scope = self._memory_scope()
+        for var in (self.base_url_var, self.model_var, self.api_key_var,
+                    self.controls_only, self.conversation_enabled):
+            var.trace_add("write", self._sync_conversation)
+        self._layout_conversation()
         self._restore_log_history()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         # Global F8 works while other apps own the keyboard; the Tk binding is a fallback.
@@ -235,13 +253,20 @@ class SkydiveApp:
         self.task_entry.place(x=6, y=1, width=362, height=26)
         self.task_entry.bind("<Return>", self._submit_entry)
         self.task_entry.bind("<KP_Enter>", self._submit_entry)
+        self.task_entry.bind("<Control-n>", self.new_session)
         self.task_entry.bind("<FocusIn>", self._update_placeholder)
         self.task_entry.bind("<FocusOut>", self._update_placeholder)
         self.task_var.trace_add("write", self._update_placeholder)
+        self.new_session_button = tk.Button(
+            field, text="新建会话", command=self.new_session, bg="#ECF3FF", fg="#225ECC",
+            activebackground="#DBE9FF", activeforeground="#174BA2", cursor="hand2",
+            relief="flat", bd=0, highlightthickness=0, takefocus=False, padx=0, pady=0,
+            font=("Microsoft YaHei UI", 9),
+        )
 
         self.placeholder = tk.Label(
             field, text="输入任务，按回车开始…", bg=OVERLAY_FIELD, fg=OVERLAY_HINT,
-            font=("Microsoft YaHei UI", 10), cursor="xterm",
+            font=("Microsoft YaHei UI", 10), cursor="xterm", anchor="w",
         )
         self.placeholder.bind("<Button-1>", lambda _e: self._focus_task_entry())
         field.bind("<Button-1>", lambda _e: self._focus_task_entry())
@@ -286,6 +311,9 @@ class SkydiveApp:
             "paused": "任务已暂停，可点“中止任务”取消…",
             "stopping": "正在停止任务…",
         }
+        if getattr(self, "conversation", None):
+            hints["idle"] = self.conversation.question or (
+                "可以接着说，或输入新任务…" if self.voice_active else "继续提问，或输入新任务…")
         preview = self._partial_text if self.voice_active and state == "idle" else ""
         self.placeholder.configure(text=preview or hints.get(state, hints["idle"]),
                                    fg="#087D72" if preview else OVERLAY_HINT)
@@ -296,13 +324,68 @@ class SkydiveApp:
         if self.task_entry.get() or (focused and not preview):
             self.placeholder.place_forget()
         else:
-            self.placeholder.place(x=8, y=4)
+            self.placeholder.place(x=8, y=4, width=getattr(self, "_entry_width", 362) - 4, anchor="nw")
             self.placeholder.lift()
 
     def _set_task_state(self, state):
         self.card.set_task_state(state)
-        self.task_entry.place_configure(width=max(120, self.card.field_width - 12))
+        self._layout_conversation()
+
+    def _layout_conversation(self):
+        width = self.card.field_width
+        visible = self.conversation and self.card.task_state in ("idle", "draft")
+        if visible:
+            self.new_session_button.place(x=width - 76, y=2, width=73, height=24)
+            self.new_session_button.lift()
+        else:
+            self.new_session_button.place_forget()
+        self._entry_width = max(120, width - (86 if visible else 12))
+        self.task_entry.place_configure(width=self._entry_width)
+        self.conversation_label.configure(text=f"连续会话 · {len(self.conversation)} 轮")
         self._update_placeholder()
+
+    def _memory_scope(self):
+        profile = self.profiles[self.active_index]["id"] if 0 <= self.active_index < len(self.profiles) else None
+        return (profile, chat_endpoint(self.base_url_var.get()), self.model_var.get().strip(),
+                hash(self.api_key_var.get().strip() or self._env_key()), self.controls_only.get(),
+                self.conversation_enabled.get())
+
+    def _sync_conversation(self, *_):
+        scope = self._memory_scope()
+        if scope != self._conversation_scope:
+            self._conversation_scope = scope
+            self._fast_stop()  # Also invalidate a delayed focus retry using an old client.
+            self._reset_conversation()
+
+    def _reset_conversation(self):
+        # Replace, don't mutate. A worker finishing after a reset cannot repopulate it.
+        self.conversation = Conversation()
+        self._turn_session = None
+        self.card.clear_history()
+        self._layout_conversation()
+
+    def new_session(self, _event=None):
+        if self.running:
+            self._discard_events = True
+            self.stop_task()
+        else:
+            self._fast_stop()
+        self._clear_partial()
+        self._reset_conversation()
+        notice = getattr(self, "_notice", None)
+        if notice is not None and notice.winfo_exists():
+            notice.destroy()
+        self.task_var.set("")
+        self._last_terminal = None
+        self._last_preview = self._preview_image = None
+        self.preview_label.configure(image="", text="等待截图…", width=38, height=15)
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.configure(state="disabled")
+        self._log("system", "已新建会话。")
+        self._set_status("已新建会话。")
+        self._set_status_color(OVERLAY_IDLE)
+        return "break"
 
     def _build_settings_window(self):
         win = tk.Toplevel(self.root)
@@ -326,6 +409,14 @@ class SkydiveApp:
         header_row.pack(fill="x")
         ttk.Label(header_row, text="设置", style="Title.TLabel").pack(side="left")
         ttk.Button(header_row, text="关闭", style="Secondary.TButton", command=self.hide_settings).pack(side="right")
+        ttk.Button(header_row, text="新建会话", style="Secondary.TButton",
+                   command=self.new_session).pack(side="right", padx=(8, 12))
+        self.conversation_label = tk.Checkbutton(
+            header_row, variable=self.conversation_enabled, bg=BG, fg=TEXT, selectcolor=PANEL,
+            activebackground=BG, activeforeground=TEXT, font=("Microsoft YaHei UI", 10),
+            highlightthickness=0, cursor="hand2",
+        )
+        self.conversation_label.pack(side="right")
         ttk.Label(header, text="本机语音 · 点击开始后直接说话 · F8 中止执行", style="Subtitle.TLabel").pack(
             anchor="w", pady=(2, 0))
         ttk.Separator(win, orient="horizontal").pack(fill="x", pady=(4, 10))
@@ -333,11 +424,12 @@ class SkydiveApp:
         footer = ttk.Frame(win, padding=(24, 0, 24, 12))
         # Pack the footer before the expandable body so it stays visible when the window is short.
         footer.pack(side="bottom", fill="x")
-        ttk.Button(footer, text="撤销发送授权", command=self._forget_sharing,
+        ttk.Button(footer, text="撤销全部授权", command=self._forget_sharing,
                    style="Secondary.TButton").pack(side="right", padx=(8, 0))
-        ttk.Label(footer,
-                  text="隐私提醒：模型任务发送指令、控件名和近期动作，默认也发送主屏截图。请勿在含密码、验证码、支付信息的页面启用。",
-                  style="Muted.TLabel", wraplength=635, justify="left").pack(anchor="w")
+        self.sharing_button = ttk.Button(footer, style="Save.TButton", command=self._change_sharing)
+        self.sharing_button.pack(side="right", padx=(8, 0))
+        self.sharing_label = ttk.Label(footer, style="Muted.TLabel", wraplength=490, justify="left")
+        self.sharing_label.pack(anchor="w")
 
         main = ttk.Frame(win, padding=(24, 0, 24, 10))
         main.pack(fill="both", expand=True)
@@ -432,19 +524,154 @@ class SkydiveApp:
         self.local_button.pack(side="left")
         ttk.Label(local_row, textvariable=self.local_model_status, style="CardMuted.TLabel").pack(
             side="left", padx=(10, 0))
+        self.probe_button = ttk.Button(local_row, text="测试视觉", style="Save.TButton",
+                                       command=self._test_vision)
+        self.probe_button.pack(side="right")
+        ttk.Label(local_row, text="只发合成图，不操作电脑", style="CardMuted.TLabel").pack(
+            side="right", padx=8)
+        live_row = ttk.Frame(settings_card, style="Card.TFrame")
+        live_row.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(10, 0))
+        ttk.Label(live_row, text="Gemini Live · 实验", style="Card.TLabel").pack(side="left")
+        ttk.Entry(live_row, textvariable=self.live_key, show="•", width=22).pack(side="left", padx=8)
+        ttk.Label(live_row, text="独立 Gemini Key，不保存", style="CardMuted.TLabel").pack(side="left")
+        ttk.Button(live_row, text="向 Google 共享主屏和麦克风并开始", style="Save.TButton",
+                   command=self._start_live).pack(side="right")
+        ttk.Label(settings_card, text="本次会话持续发送音视频并可操作当前窗口，会产生费用。F8 结束。普通“开始”仍使用本地语音。",
+                  style="CardMuted.TLabel").grid(row=7, column=0, columnspan=4, sticky="w", pady=(4, 0))
         win.update_idletasks()
         _apply_dark_window(win)
 
-    def _forget_sharing(self):
+    def _test_vision(self):
+        if self.running or self.probe_button.instate(["disabled"]):
+            return
+        if self.controls_only.get():
+            self._log("warning", "已选择仅发控件，未发送测试图片。")
+            return
         try:
-            forget_sharing()
-            self._log("system", "已撤销授权，下次使用模型时在浮窗内确认。")
+            client = OpenAICompatibleClient(self.base_url_var.get(),
+                self.api_key_var.get().strip() or self._env_key(), self.model_var.get())
+        except ValueError as exc:
+            self._log("warning", str(exc))
+            return
+        label = f"{client.model} · {origin(client.base_url)[1]}"
+        self.probe_button.configure(state="disabled", text="测试中…")
+        self._log("system", f"测试 {label} 的图片输入和动作格式，仅发送随机色块图和测试指令。")
+
+        def run():
+            start = time.monotonic()
+            try:
+                ok = client.probe_vision()
+                detail = "图片定位和动作格式通过" if ok else "接口已响应，但未正确定位色块或动作格式不符"
+            except InvalidModelOutput:
+                ok, detail = False, "回复不符合动作 JSON 格式"
+            except ModelError as exc:
+                ok, detail = False, str(exc)
+            except Exception:
+                ok, detail = False, "请求失败，请检查接口、模型和密钥格式"
+            elapsed = time.monotonic() - start
+            phases = f" · {client.phase_times}" if client.phase_times else ""
+            self.events.put(("__probe__", (ok, f"{label} · {detail} · {elapsed:.2f} 秒{phases}"), None))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _start_live(self):
+        if self.running:
+            return
+        key = self.live_key.get().strip() or os.getenv("GEMINI_API_KEY", "").strip()
+        if not key or not key.isascii() or any(c.isspace() for c in key):
+            self._log("warning", "请在 Gemini Live 一栏填写独立的 Gemini API Key。")
+            return
+        if self.controls_only.get() or not self.voice_auto.get():
+            self._log("warning", "仅发控件或仅听写模式下不启动实时共享。")
+            return
+        if self._read_max_steps() is None:
+            return
+        target = self._previous_window
+        if not target:
+            self._log("warning", "请先点击要操作的窗口，再打开设置。")
+            return
+        self.stop_voice()
+        self.live_key.set("")
+        self.hide_settings()
+        if not try_focus(target) or foreground() != target:
+            self._submit_warning("未切回目标窗口，未开始共享")
+            return
+        browser = Browser.current()
+        context = browser.bind(current_target) if browser else current_target
+        agent = LiveAgent(key, target, context, browser,
+            lambda kind, text="", image=None: self.events.put((kind, text, image)),
+            self._request_confirmation, self.stepwise_var.get(), self._max_steps)
+        self._last_terminal = None
+        self.agent = agent
+        self._set_running(True)
+        self.card.set_voice_active(True)
+        self.live_banner = tk.Label(self.card.field_window, bg="#FFF1EF", fg="#A72D32",
+                                    font=("Microsoft YaHei UI", 9, "bold"), anchor="w",
+                                    text="  Gemini Live · 正在连接 · F8 结束")
+        self.live_banner.place(x=0, y=0, relwidth=1, height=28)
+        self._set_status("Gemini Live · 正在连接")
+        self._set_status_color(OVERLAY_ERROR)
+        if not self._watch_input(agent):
+            return
+        def run():
+            try:
+                agent.run()
+            finally:
+                self.events.put(("__finished__", "", None))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _refresh_sharing(self, *_):
+        base = self.base_url_var.get().strip()
+        self._granted_scope = None
+        if not origin(base):
+            self.sharing_label.configure(text="请填写有效的模型接口地址。")
+            self.sharing_button.configure(text="保存并授权", state="disabled")
+            return
+        endpoint = chat_endpoint(base)
+        controls = self.controls_only.get()
+        allowed = sharing_allowed(endpoint, controls)
+        if allowed:
+            self._granted_scope = (endpoint, controls)
+        scope = "指令、控件名、近期动作" if controls else "主屏截图、指令、控件名、近期动作"
+        status = "已授权" if allowed else "未授权"
+        self.sharing_label.configure(text=f"{status} · {urlsplit(base).netloc}\n发送{scope}，连续会话还会附上最近任务摘要。")
+        self.sharing_button.configure(text="撤销当前授权" if allowed else "保存并授权", state="normal")
+
+    def _change_sharing(self):
+        if self._granted_scope is not None:
+            self._forget_sharing(*self._granted_scope)
+            return
+        try:
+            client = OpenAICompatibleClient(self.base_url_var.get(),
+                self.api_key_var.get().strip() or self._env_key(), self.model_var.get())
+        except ValueError as exc:
+            self._log("warning", str(exc))
+            return
+        if not self.save_settings():
+            return
+        try:
+            remember_sharing(client.endpoint, self.controls_only.get())
+        except OSError:
+            self._log("warning", "设置已保存，但无法保存授权，请检查配置目录权限。")
+            return
+        self._refresh_sharing()
+        self._log("system", "已记住当前接口和发送范围，执行任务时将直接使用。")
+
+    def _forget_sharing(self, endpoint=None, controls_only=False):
+        try:
+            forget_sharing(endpoint, controls_only)
+            if hasattr(self, "conversation"):
+                self._fast_stop()
+                self._reset_conversation()
+            self._refresh_sharing()
+            self._log("system", "已撤销当前发送授权。" if endpoint else "已撤销全部发送授权。")
         except OSError:
             self._log("warning", "撤销失败，请检查配置目录权限。")
 
     def open_settings(self):
         if self.running:
             self.stop_task()
+        self._refresh_sharing()
         self.settings_window.deiconify()
         if self._last_preview:
             self._show_preview(self._last_preview)
@@ -472,6 +699,7 @@ class SkydiveApp:
         # The previous preview silently enabled stepwise confirmation by default.
         self.stepwise_var.set(bool(cfg.get("inline_review") and cfg["stepwise"]))
         self.controls_only.set(bool(cfg.get("controls_only")))
+        self.conversation_enabled.set(cfg.get("conversation", True))
         self._max_steps = cfg["max_steps"]
         self.max_steps_var.set(str(self._max_steps))
         self._refresh_profile_selector()
@@ -486,6 +714,7 @@ class SkydiveApp:
         if target is None or target != self._loaded_origin:
             self.api_key_var.set("")
         self._loaded_origin = target
+        self._refresh_sharing()
 
 
     def _read_max_steps(self):
@@ -544,6 +773,7 @@ class SkydiveApp:
             "stepwise": bool(self.stepwise_var.get()),
             "inline_review": True,
             "controls_only": bool(self.controls_only.get()),
+            "conversation": self.conversation_enabled.get(),
             "max_steps": self._max_steps,
             "remember_key": bool(profile["remember_key"]),
             "active_profile": profile["id"],
@@ -616,6 +846,7 @@ class SkydiveApp:
             "stepwise": bool(self.stepwise_var.get()),
             "inline_review": True,
             "controls_only": bool(self.controls_only.get()),
+            "conversation": self.conversation_enabled.get(),
             "max_steps": self._max_steps,
             "remember_key": active["remember_key"],
             "active_profile": active["id"],
@@ -642,6 +873,7 @@ class SkydiveApp:
             self._log("warning", f"设置保存失败：{exc}")
             return
         self._log("system", f"设置已保存到本地；API Key：{key_state}。")
+        return True
 
     def toggle_local_model(self):
         if self._local_starting:
@@ -771,7 +1003,7 @@ class SkydiveApp:
         self._insert_log_line(f"[{stamp}] {message}\n", tag)
         try:
             # Never persist transcripts, input values, model text or remote error bodies.
-            if tag in {"user", "assistant", "action", "done", "error", "warning"} or message.startswith("语音指令"):
+            if tag in {"user", "assistant", "action", "done", "error", "warning", "stopped"} or message.startswith("语音指令"):
                 append_log(tag, "内容仅在当前会话显示")
             else:
                 append_log(tag, message)
@@ -846,12 +1078,20 @@ class SkydiveApp:
         notice = getattr(self, "_notice", None)
         if notice is not None and notice.winfo_exists():
             notice.destroy()
-        epoch = self._interrupt
         if self.running or self._approval:
             return
         instruction = self.task_entry.get().strip()
         if not instruction:
             messagebox.showinfo("缺少任务指令", "请先输入你想让电脑完成的任务。", parent=self._dialog_parent())
+            return
+        command = instruction.strip(" \t。.!！?？")
+        if command in NEW_SESSION:
+            self.new_session()
+            return
+        self._sync_conversation()
+        epoch = self._interrupt
+        if command in FOLLOW_UP and not self.conversation:
+            self._submit_warning("没有可接续的会话，请说清要做的任务。")
             return
         if self._read_max_steps() is None:
             return
@@ -867,7 +1107,8 @@ class SkydiveApp:
                 client = OpenAICompatibleClient(self.base_url_var.get(), api_key, self.model_var.get())
                 client.controls_only = self.controls_only.get()
             except ValueError as exc:
-                if not click_target(instruction):
+                if not click_target(instruction) and not (local_plan(instruction)
+                        and not self.stepwise_var.get() and not self.controls_only.get()):
                     messagebox.showwarning("接口设置不完整", str(exc), parent=self._dialog_parent())
                     return
         if self.settings_window.winfo_viewable():
@@ -895,6 +1136,11 @@ class SkydiveApp:
 
     def _focused_task(self, instruction, client, epoch):
         browser = Browser.current()
+        if client is None and not browser and local_plan(instruction):
+            self._submit_warning("请先切换到浏览器再执行")
+            return
+        if client is not None:
+            client.browser_plans = bool(browser and not self.stepwise_var.get())
         current = browser.bind(current_target) if browser else current_target
         try:
             initial = current()
@@ -913,6 +1159,9 @@ class SkydiveApp:
     def _begin_task(self, instruction, client, context, browser, target, epoch):
         if self.running or self._closing or epoch != self._interrupt:
             return
+        self._turn_session = self.conversation if self.conversation_enabled.get() else None
+        if client is not None and self._turn_session and can_remember(instruction):
+            client.conversation = self._turn_session.context()
         self._last_terminal = None
         self._log("user", "任务：" + instruction)
         self._set_status("准备开始…")
@@ -931,13 +1180,35 @@ class SkydiveApp:
         )
         if epoch != self._interrupt:
             self.agent.stop()
+        if not self._watch_input(self.agent):
+            return
         thread = threading.Thread(target=self._run_agent, args=(self.agent, target), daemon=True)
         thread.start()
+
+    def _watch_input(self, owner):
+        self._taken_over = False
+        def interrupt():
+            with self._stop_lock:
+                if self.agent is not owner or owner.token.is_set():
+                    return
+                self._taken_over = True
+                self._interrupt += 1
+                self._pending_voice = None
+                owner.stop()
+        self._takeover = Takeover(interrupt, lambda: self._approval is not None)
+        if self._takeover.start():
+            return True
+        owner.stop()
+        self._on_finished()
+        self._submit_warning("无法启动人工接管检测，任务已停止")
+        return False
 
     def _authorize_model(self, agent, target):
         client = agent.client
         if client and not sharing_allowed(client.endpoint, client.controls_only):
             scope = "指令和控件" if client.controls_only else "主屏截图和控件"
+            if client.conversation:
+                scope += "及会话摘要"
             endpoint = client.endpoint
             label = "DeepSeek" if endpoint == "https://api.deepseek.com/chat/completions" else endpoint
             if (foreground() != target or not self._request_confirmation(
@@ -960,7 +1231,8 @@ class SkydiveApp:
             if target is None and agent.client is None:
                 if agent.token.is_set() or (shortcut(agent.instruction) or {}).get("type") not in ("launch", "navigate"):
                     return
-            elif isinstance(agent.instruction, str) and click_target(agent.instruction) and agent.client:
+            elif (isinstance(agent.instruction, str) and agent.client and
+                  (click_target(agent.instruction) or local_plan(agent.instruction))):
                 if foreground() != target or agent.token.is_set():
                     return
                 agent.authorize_model = lambda: self._authorize_model(agent, target)
@@ -1017,7 +1289,9 @@ class SkydiveApp:
         self._log("status", "任务已继续。")
 
     def toggle_voice(self):
-        if self.voice_active:
+        if isinstance(self.agent, LiveAgent):
+            self.stop_task()
+        elif self.voice_active:
             self.stop_voice()
         else:
             self.start_voice()
@@ -1074,6 +1348,9 @@ class SkydiveApp:
         if not self.voice_active:
             return
         self._clear_partial()
+        if action == "resume" and not self.running and "".join(phrase.split()) in FOLLOW_UP:
+            action = "task"
+            phrase = "".join(phrase.split())
         if action == "task":
             if self.running or isinstance(self._approval, tk.Frame):
                 if self.agent:
@@ -1196,6 +1473,13 @@ class SkydiveApp:
                         self._set_status("正在停止…")
                 elif kind == "__finished__":
                     self._on_finished()
+                elif kind == "__probe__":
+                    ok, detail = text
+                    self.probe_button.configure(state="normal", text="测试视觉")
+                    self._log("done" if ok else "warning", detail)
+                elif kind == "live":
+                    if self.live_banner is not None:
+                        self.live_banner.configure(text="  共享中 · " + text[-18:])
                 elif kind == "__voice__":
                     if self.voice_active and text[2] == self._interrupt and not is_blocked_task(text[1]):
                         self.card.remember_voice(text[1])
@@ -1247,7 +1531,11 @@ class SkydiveApp:
                 bar.after(35, watch)
 
         sharing = holder["sharing"]
-        text = summary if sharing else summary.split("\n\n即将执行：", 1)[-1].strip()
+        text = summary
+        if not sharing:
+            reason, separator, action = summary.rpartition("\n\n即将执行：")
+            if separator:
+                text = f"{action.strip()} · {reason.strip()}"
         self._log("warning", summary)
         self._set_status("请在浮窗内核对，按 F8 可中止。")
         self._set_status_color(OVERLAY_WARN)
@@ -1268,6 +1556,8 @@ class SkydiveApp:
         watch()
 
     def _handle_event(self, kind, text, image):
+        if self._discard_events:
+            return
         paused = self.running and self.agent is not None and self.agent.is_paused()
         stopping = self.running and self.agent is not None and self.agent.token.is_set()
         if kind == "status":
@@ -1322,8 +1612,30 @@ class SkydiveApp:
             pass
 
     def _on_finished(self):
+        if self._takeover:
+            self._takeover.close()
+            self._takeover = None
+        if self._taken_over:
+            self._last_terminal = ("已人工接管，剩余动作已取消。", False)
+            self._log("stopped", self._last_terminal[0])
+        live = isinstance(self.agent, LiveAgent)
+        if live:
+            self.live_banner.destroy()
+            self.live_banner = None
+            self.card.set_voice_active(False)
+        elif (self.agent and (self.agent.outcome or self.agent.clarification)
+              and not self._taken_over and not self.agent.token.is_set()
+              and self._turn_session is self.conversation):
+            self.conversation.remember(self.agent.instruction, self.agent.outcome or self.agent.clarification,
+                                       question=bool(self.agent.clarification))
+            if self.task_var.get().strip() == self.agent.instruction:
+                self.task_var.set("")
+        self._turn_session = None
         self._set_running(False)
         self.agent = None
+        if self._discard_events:
+            self._discard_events = False
+            self._last_terminal = ("已新建会话。", False)
         if self._last_terminal:
             status, is_error = self._last_terminal
             self._set_status(status)
@@ -1331,6 +1643,8 @@ class SkydiveApp:
                 self._set_status_color(OVERLAY_SUCCESS)
             elif is_error:
                 self._set_status_color(OVERLAY_ERROR)
+                if live:
+                    self._submit_warning("实时连接失败，请检查 Google 密钥和网络")
             else:
                 self._set_status_color(OVERLAY_IDLE)
         else:
@@ -1344,6 +1658,8 @@ class SkydiveApp:
         self._closing = True
         if self.agent is not None:
             self.agent.stop()
+        if self._takeover:
+            self._takeover.close()
         self.voice_active = False
         self.voice.stop()
         self._local_server.stop()

@@ -11,6 +11,32 @@ class Controls {
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(System.Drawing.Point point);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
 
+    // Only the browser's own toolbar qualifies. A page can label an edit
+    // control "address bar", so reject every path through a web document.
+    static bool MatchesSearch(AutomationElement root, string expected) {
+        var field = AutomationElement.FocusedElement;
+        if (field == null || (expected != null && String.IsNullOrWhiteSpace(expected))) return false;
+        var c = field.Current;
+        if (c.ControlType != ControlType.Edit || c.IsPassword || c.IsOffscreen ||
+            !c.IsEnabled || !c.HasKeyboardFocus || c.ProcessId != root.Current.ProcessId) return false;
+        if (c.AutomationId != "addressEditBox" && c.AutomationId != "urlbar-input" &&
+            c.ClassName != "OmniboxViewViews" && c.ClassName != "OmniboxView") return false;
+        bool toolbar = false;
+        var node = field;
+        for (int depth = 0; depth < 32; depth++) {
+            node = TreeWalker.RawViewWalker.GetParent(node);
+            if (node == null || node.Current.ControlType == ControlType.Document) return false;
+            if (node.Current.ControlType == ControlType.ToolBar) toolbar = true;
+            if (!Automation.Compare(node, root)) continue;
+            object value;
+            return toolbar && field.TryGetCurrentPattern(ValuePattern.Pattern, out value)
+                && !((ValuePattern)value).Current.IsReadOnly
+                && (expected == null || ((ValuePattern)value).Current.Value == expected)
+                && Automation.Compare(field, AutomationElement.FocusedElement);
+        }
+        return false;
+    }
+
     [MTAThread]
     static int Main(string[] args) {
         SetProcessDPIAware();
@@ -39,7 +65,10 @@ class Controls {
             }
             return 1;
         }
-        if (web) {
+        bool search = args.Length > 1 && args[1] == "search";
+        bool address = args.Length > 1 && args[1] == "address";
+        bool page = args.Length > 1 && args[1] == "page";
+        if (web || search || address || page) {
             // Never return browser chrome, other tabs, URLs or input values to the model.
             var selected = root.FindFirst(TreeScope.Descendants, new AndCondition(
                 new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem),
@@ -48,8 +77,18 @@ class Controls {
                 new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document),
                 new PropertyCondition(AutomationElement.IsOffscreenProperty, false)));
             if (GetForegroundWindow() != hwnd) return 1;
+            if (search || address) {
+                // Input arrives over stdin, never on the command line. Do not
+                // return text from the focused field or any other control.
+                Console.InputEncoding = new UTF8Encoding(false);
+                if (selected == null || !MatchesSearch(root, address ? null : Console.In.ReadToEnd())
+                        || GetForegroundWindow() != hwnd) return 1;
+                Console.Write(address ? "ADDRESS" : "SEARCH");
+            }
+            if (page) Console.Write("PAGE");
             Console.WriteLine("@{0}\t{1}", selected == null ? "" : string.Join(".",selected.GetRuntimeId()),
                               document == null ? "" : string.Join(".",document.GetRuntimeId()));
+            if (!web) return 0;
             if (document == null) return 0;
             root = document;
             clock.Restart();

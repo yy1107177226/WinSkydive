@@ -2,6 +2,8 @@
 import ctypes
 from ctypes import wintypes
 import os
+from pathlib import Path
+import subprocess
 
 from .desktop import foreground, normalized_to_pixel, user32
 
@@ -50,6 +52,15 @@ def title(hwnd):
     return buf.value
 
 
+def check_window_point(owner, ctx, action):
+    if action["type"] not in ("click", "move", "scroll"):
+        return
+    point = normalized_to_pixel(action["x"], action["y"], *ctx[2:4])
+    child = user32.WindowFromPoint(wintypes.POINT(*point))
+    if not child or user32.GetAncestor(child, 2) != owner[0]:
+        raise RuntimeError("目标不在当前窗口内或已被遮挡，已取消操作。")
+
+
 class Browser:
     def __init__(self, owner, name):
         self.owner, self.name = owner, name
@@ -82,18 +93,46 @@ class Browser:
                     y=round(1000*(top+0.6*(bottom-top))/(h-1)))
 
     def check_point(self, ctx, action):
-        if action["type"] not in ("click", "move", "scroll"):
-            return
-        point = normalized_to_pixel(action["x"], action["y"], *ctx[2:4])
-        child = user32.WindowFromPoint(wintypes.POINT(*point))
-        if not child or user32.GetAncestor(child, 2) != self.owner[0]:
-            raise RuntimeError("目标不在当前浏览器内或已被遮挡，已取消操作。")
+        check_window_point(self.owner, ctx, action)
 
     def accept(self, snapshot):
         if self.tab and self.tab != snapshot.tab:
             raise RuntimeError("标签页已切换，任务已停止。")
         if snapshot.tab:
             self.tab = snapshot.tab
+
+    def _probe(self, mode, query=""):
+        if foreground() != self.owner:
+            return None
+        exe = Path(__file__).resolve().parents[1] / ".venv/controls.exe"
+        try:
+            result = subprocess.run([exe, str(self.owner[0]), mode],
+                input=query.encode("utf8"), capture_output=True, check=True,
+                timeout=1.2, creationflags=subprocess.CREATE_NO_WINDOW)
+            prefix, identity = result.stdout.decode("ascii").rstrip("\r\n").split("@")
+            tab, document = identity.split("\t")
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+        if prefix == mode.upper() and tab and foreground() == self.owner:
+            return tab, document
+        return None
+
+    def page(self):
+        from .realtime import Snapshot
+        identity = self._probe("page")
+        if not identity:
+            raise RuntimeError("无法核对当前浏览器标签页，未继续操作。")
+        snapshot = Snapshot()
+        snapshot.tab, snapshot.document = identity
+        self.accept(snapshot)
+        return snapshot
+
+    def matches_search(self, snapshot, query):
+        """None checks focus before typing. A string requires exact equality."""
+        if not self.tab or snapshot is None or snapshot.tab != self.tab:
+            return False
+        identity = self._probe("address") if query is None else self._probe("search", query)
+        return identity == (snapshot.tab, snapshot.document)
 
     def verify(self, ctx, original, row):
         from .realtime import read_uia

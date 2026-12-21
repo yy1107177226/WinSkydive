@@ -34,14 +34,35 @@ class Frames:
         threading.Thread(target=self.produce, daemon=True).start()
 
     def produce(self):
+        from .desktop import capture_primary_jpeg
+        video = None
+        if (self.agent.capture_jpeg is capture_primary_jpeg
+                and not getattr(self.agent.client, "controls_only", False)):
+            try:
+                from .video import DesktopVideo
+                video = DesktopVideo(self.agent.context, self.agent.token.is_set,
+                                     self.agent.is_paused).start()
+            except Exception:
+                self.agent._emit("status", "实时采集不可用，已回退主屏截图。")
+        try:
+            self._produce(video)
+        finally:
+            if video:
+                video.close()
+
+    def _produce(self, video):
         a = self.agent
+        last_capture = 0
         while not self.closed.is_set() and not a.token.is_set():
             if self.active.is_set() and not a.is_paused():
                 stamp = time.monotonic()
                 generation = a._generation
                 try:
                     ctx = a.context()
-                    data = a.capture_jpeg()
+                    data = video.jpeg(ctx, after=max(self.after, last_capture)) if video else None
+                    last_capture = time.monotonic()
+                    if data is None:
+                        data = a.capture_jpeg()
                     sample = thumbnail(data)
                     if a.context() != ctx:
                         data = None

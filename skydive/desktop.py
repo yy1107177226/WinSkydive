@@ -15,6 +15,7 @@ from pathlib import Path
 from PIL import ImageGrab
 
 IS_WINDOWS = sys.platform == "win32"
+INPUT_TAG = int.from_bytes(os.urandom(4), "little") or 1
 
 if IS_WINDOWS:
     user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -515,7 +516,7 @@ def validate_action(action):
     raise ValueError(f"不支持的动作类型：{kind}")
 
 
-def risk_reasons(task_text, result):
+def risk_reasons(task_text, result, *, verified_search=False):
     text = (task_text or "").lower()
     reasons = []
     if result.risk == "high":
@@ -531,8 +532,11 @@ def risk_reasons(task_text, result):
             reasons.append("输入内容可能执行系统命令或修改系统设置")
     if action.get("type") == "key":
         keys = {k.strip().lower() for k in action.get("keys", [])}
-        if keys.intersection({"return", "enter"}) or (keys.intersection({"ctrl", "control"}) and "v" in keys):
-            reasons.append("提交或粘贴前请核对目标窗口和内容")
+        if keys.intersection({"return", "enter"}) and not (
+                verified_search and action["keys"] in (["enter"], ["return"])):
+            reasons.append("回车可能提交内容，请核对目标")
+        if keys.intersection({"ctrl", "control"}) and "v" in keys:
+            reasons.append("粘贴前请核对目标窗口和内容")
         if "delete" in keys or "del" in keys:
             reasons.append("Delete 键可能删除选中内容")
         if "win" in keys:
@@ -577,14 +581,14 @@ def is_sensitive_app(task_text):
     return _contains_keyword(task_text, SENSITIVE_APP_HINTS)
 
 
-def requires_confirmation(task_text, stepwise, result):
+def requires_confirmation(task_text, stepwise, result, *, verified_search=False):
     if stepwise:
         return True, "已开启逐步确认"
     if is_sensitive_app(task_text):
         return True, "该任务涉及敏感应用，需要确认"
     if needs_sensitive_policy(task_text):
         return True, "任务包含付款、删除、发送等敏感操作关键词，需要确认"
-    reasons = risk_reasons(task_text, result)
+    reasons = risk_reasons(task_text, result, verified_search=verified_search)
     if reasons:
         return True, "；".join(reasons)
     return False, ""
@@ -637,11 +641,11 @@ def _send_inputs(inputs):
 
 
 def _mouse_input(flags, dx=0, dy=0, data=0):
-    return INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx, dy, data, flags, 0, 0))
+    return INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx, dy, data, flags, 0, INPUT_TAG))
 
 
 def _key_input(vk=0, scan=0, flags=0):
-    return INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk, scan, flags, 0, 0))
+    return INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk, scan, flags, 0, INPUT_TAG))
 
 
 def _move_cursor(x, y):

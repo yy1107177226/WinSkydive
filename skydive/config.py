@@ -26,6 +26,7 @@ DEFAULTS = {
     "stepwise": False,
     "inline_review": False,
     "controls_only": False,
+    "conversation": True,
     "remember_key": os.getenv("WINSKYDIVE_PREVIEW") != "1",
     "active_profile": "default",
     "profiles": [dict(DEFAULT_PROFILE)],
@@ -187,6 +188,7 @@ def sanitize(raw):
         result["max_steps"] = max(1, min(50, max_steps))
     for field in ("inline_review", "controls_only"):
         result[field] = raw.get(field) is True
+    result["conversation"] = raw.get("conversation", True) is True
     stepwise = raw.get("stepwise")
     if isinstance(stepwise, bool):
         result["stepwise"] = stepwise
@@ -278,17 +280,40 @@ def _sharing_key(endpoint, controls_only):
     return hashlib.sha256(("v1|" + scope + "|" + endpoint).encode()).hexdigest()
 
 
-def sharing_allowed(endpoint, controls_only):
+def _sharing_keys():
     try:
         raw = (config_dir() / "sharing.json").read_text(encoding="utf-8")
-        return json.loads(raw) == _sharing_key(endpoint, controls_only)
-    except (OSError, ValueError):
+        saved = json.loads(raw)
+    except (FileNotFoundError, ValueError):
+        return set()
+    # Older builds stored just the most recently approved digest.
+    if isinstance(saved, str):
+        saved = [saved]
+    if not isinstance(saved, list):
+        return set()
+    return {item for item in saved if isinstance(item, str) and len(item) == 64
+            and all(c in "0123456789abcdef" for c in item)}
+
+
+def sharing_allowed(endpoint, controls_only):
+    try:
+        return _sharing_key(endpoint, controls_only) in _sharing_keys()
+    except OSError:
         return False
 
 
 def remember_sharing(endpoint, controls_only):
-    _write_json(config_dir() / "sharing.json", _sharing_key(endpoint, controls_only))
+    keys = _sharing_keys()
+    keys.add(_sharing_key(endpoint, controls_only))
+    _write_json(config_dir() / "sharing.json", sorted(keys))
 
 
-def forget_sharing():
-    (config_dir() / "sharing.json").unlink(missing_ok=True)
+def forget_sharing(endpoint=None, controls_only=False):
+    path = config_dir() / "sharing.json"
+    if endpoint is not None:
+        keys = _sharing_keys()
+        keys.discard(_sharing_key(endpoint, controls_only))
+        if keys:
+            _write_json(path, sorted(keys))
+            return
+    path.unlink(missing_ok=True)

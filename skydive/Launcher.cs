@@ -7,7 +7,7 @@ using System.Windows.Forms;
 internal static class Launcher {
     const string Python = @".venv\Scripts\python.exe";
     const string PythonW = @".venv\Scripts\pythonw.exe";
-    const string Ready = @".venv\live.ready";
+    const string Ready = @".venv\video-v1.ready";
     static Form progress;
 
     static void Status(string text) {
@@ -54,10 +54,13 @@ internal static class Launcher {
             if (Run(Python, "-c \"import sys,struct,tkinter; sys.exit(sys.version_info[:2]!=(3,12) or struct.calcsize('P')!=8)\"") != 0)
                 throw new Exception("需要带有 Tk 的 Python 3.12 x64。");
             string source = Directory.Exists("wheels") && Directory.GetFiles("wheels","sherpa_onnx-*.whl").Length > 0
+                && Directory.GetFiles("wheels","windows_capture-*.whl").Length > 0
+                && Directory.GetFiles("wheels","opencv_python-*.whl").Length > 0
+                && Directory.GetFiles("wheels","websockets-*.whl").Length > 0
                 ? "--no-index --find-links wheels " : "--only-binary=:all: ";
             if (Run(Python, "-m pip install --disable-pip-version-check --no-input " + source +
                     "--require-hashes -r requirements.txt") != 0 ||
-                Run(Python, "-c \"import tkinter, PIL, sounddevice, sherpa_onnx, numpy\"") != 0)
+                Run(Python, "-c \"import tkinter, PIL, sounddevice, sherpa_onnx, numpy, windows_capture, cv2, websockets\"") != 0)
                 throw new Exception("安装失败。请检查网络、目录写入权限及依赖包是否完整。");
             File.WriteAllText(Ready, "ready");
         }

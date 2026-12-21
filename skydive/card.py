@@ -561,6 +561,12 @@ class OverlayCard:
         self._history_until = 0 if self._history_frame else time.monotonic() + 15
         self.refresh()
 
+    def clear_history(self):
+        self._history.clear()
+        self._history_until = 0
+        self._history_frame = None
+        self.refresh()
+
     def set_voice_active(self, active):
         if not active:
             self._history.clear()

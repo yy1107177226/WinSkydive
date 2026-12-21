@@ -131,6 +131,66 @@ class RealtimeTests(unittest.TestCase):
             controls = Targets(CTX,Browser(CTX[:2],"Edge")).public(lambda:False)
         self.assertEqual(controls,{"U0":{"name":"设置","role":"Button"}})
 
+    def search_flow(self, text="扫雷小游戏 在线玩", keys=None, matched=True, risk="safe",
+                    stepwise=False, intervening=None):
+        browser = Browser(CTX[:2], "Edge")
+        browser.matches_search = Mock(return_value=matched)
+        agent = self.make(browser=browser)
+        agent.stepwise = stepwise
+        agent.client.controls_only = False
+        agent.confirm_callback = Mock(return_value=True)
+        actions = [dict(type="type", text=text)]
+        if intervening:
+            actions.append(intervening)
+        actions.append(dict(type="key", keys=keys or ["enter"]))
+        agent.max_steps = len(actions) + 1
+        agent.client.decide.side_effect = [
+            ModelResult(risk if a["type"] == "key" else "safe", "", False, "", a, "")
+            for a in actions] + [answer()]
+        with patch("skydive.realtime.read_uia", return_value=self.web()), \
+                patch("skydive.agent.execute_action", return_value="ok") as send:
+            agent.run()
+        self.assertEqual(self.log[-1][0], "done", self.log[-1][:2])
+        self.assertEqual(send.call_count, len(actions))
+        return agent.confirm_callback, browser.matches_search
+
+    def test_native_search_enter_does_not_prompt(self):
+        confirm, check = self.search_flow()
+        confirm.assert_not_called()
+        check.assert_called_once()
+        self.assertEqual(check.call_args.args[1], "扫雷小游戏 在线玩")
+
+    def test_search_focus_or_text_mismatch_prompts(self):
+        confirm, check = self.search_flow(matched=False)
+        check.assert_called_once()
+        confirm.assert_called_once()
+        self.assertIn("回车可能提交", confirm.call_args.args[0])
+
+    def test_search_exceptions_never_skip_review(self):
+        for case in (dict(keys=["ctrl","enter"]), dict(text="https://example.com"),
+                     dict(stepwise=True), dict(risk="high"), dict(text="确认订单"),
+                     dict(intervening=dict(type="wait", seconds=.01))):
+            with self.subTest(case=case):
+                confirm, check = self.search_flow(**case)
+                check.assert_not_called()
+                self.assertIn("enter", confirm.call_args.args[0])
+
+    def test_search_reader_checks_tab_document_and_fails_closed(self):
+        browser = Browser(CTX[:2], "Edge")
+        snap = self.web()
+        browser.accept(snap)
+        with patch("skydive.browser.foreground", return_value=browser.owner), \
+                patch("skydive.browser.subprocess.run") as run:
+            for output in (b"", b"@t1\td1\n", b"SEARCH@t2\td1\n", b"SEARCH@t1\td2\n"):
+                run.return_value.stdout = output
+                self.assertFalse(browser.matches_search(snap, "test query"))
+            run.return_value.stdout = b"SEARCH@t1\td1\r\n"
+            self.assertTrue(browser.matches_search(snap, "test query"))
+            self.assertEqual(run.call_args.kwargs["input"], b"test query")
+            self.assertNotIn("test query", run.call_args.args[0])
+            run.side_effect = OSError()
+            self.assertFalse(browser.matches_search(snap, "test query"))
+
     def test_active_tab(self):
         browser = Browser(CTX[:2], "Edge")
         browser.check_point = Mock()

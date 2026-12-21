@@ -14,7 +14,8 @@ class LocalModelTests(unittest.TestCase):
 
     def test_healthy_external_server_is_reused_and_warmed(self):
         server = LocalServer()
-        with patch.object(local_model, "healthy", return_value=True), \
+        with patch.object(local_model, "available", return_value=True), \
+                patch.object(local_model, "healthy", return_value=True), \
                 patch.object(local_model, "_warmup") as warmup, \
                 patch.object(local_model.subprocess, "Popen") as popen:
             self.assertFalse(server.start())
